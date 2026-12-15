@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import inspect
+import contextlib
+import functools
 import math
 import os
 import pickle
 import queue
 import re
+import sys
 import threading
 import time
 import uuid
@@ -30,7 +32,6 @@ def _database_url() -> str:
 DATABASE_URL = _database_url()
 LOCAL_TZ = "America/Los_Angeles"
 
-STATUS_LABEL = {"early": "Early", "on_time": "On time", "late": "Late", "very_late": "Very late"}
 STATUS_COLOR = {
     "early": "#e6a100",
     "on_time": "#2e8b57",
@@ -49,15 +50,12 @@ STATUS_COLOR = {
 # - ROUTE_COLOUR: route cards, a deep green (a route is a line through town, like a green
 #   transit line on a map; stops, places, keep the site's blue). Darker and bluer than the
 #   on-time green, and only ever a card's edge or a link's text, so it never reads as "on time".
-# - GO_COLOUR: every link that opens a report card or another page (a table row's "Report →",
-#   a card's arrow, a "… →" link): the same green everywhere, whatever it opens.
+#   Every link that opens a report card or another page (a table row's "Report →", a card's
+#   arrow, a "… →" link) is the same green, whatever it opens (static/site.css).
 # - LINE_COLOURS: other lines on one chart, in this fixed order (a categorical palette checked
 #   for colour-blind separation): each line keeps its colour while it is shown.
 BRAND = "#1f5f9e"
-BRAND_TINT = "#eaf1f9"  # hover and selected backgrounds
 ROUTE_COLOUR = "#1d6b48"
-GO_COLOUR = ROUTE_COLOUR
-INK = "#1b2533"
 LINE_COLOURS = ["#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
 
 # How many arrivals a number needs before the site shows it, the same everywhere: the typical
@@ -88,6 +86,7 @@ from eugene_bus_reliability.signed import (  # noqa: E402
     SIGNED_COUNT_SUMS,
     signed_percentile,
 )
+from eugene_bus_reliability.stale_cache import StaleCache  # noqa: E402
 from eugene_bus_reliability.stop_order import route_stop_order  # noqa: E402
 
 
@@ -184,20 +183,28 @@ def _release(conn: psycopg.Connection) -> None:
         conn.close()
 
 
+# How many queries the site runs at once, over all visitors. A page's cards ask side by side
+# (section, below), and on a small server a burst of queries all slow each other down, toward
+# the 20 s limit on any one of them (sql/schema/030_roles.sql); the rest wait their turn here,
+# which doesn't count against that limit.
+_DB_SLOTS = threading.BoundedSemaphore(int(os.environ.get("DB_CONCURRENCY", "3")))
+
+
 def _run(sql: str, params: tuple = ()) -> pd.DataFrame:
     """Run one read-only query and return a DataFrame (no caching)."""
-    t0 = time.monotonic()
-    conn = _connection()
-    try:
-        with conn.transaction(), conn.cursor() as cur:
-            cur.execute("SET TRANSACTION READ ONLY")
-            cur.execute(sql, params)
-            cols = [d.name for d in cur.description]
-            rows = cur.fetchall()
-    except BaseException:
-        conn.close()  # a failed or interrupted connection is not reused
-        raise
-    _release(conn)
+    with _DB_SLOTS:
+        t0 = time.monotonic()
+        conn = _connection()
+        try:
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute("SET TRANSACTION READ ONLY")
+                cur.execute(sql, params)
+                cols = [d.name for d in cur.description]
+                rows = cur.fetchall()
+        except BaseException:
+            conn.close()  # a failed or interrupted connection is not reused
+            raise
+        _release(conn)
     df = readable_stop_names(pd.DataFrame(rows, columns=cols))
     seconds = time.monotonic() - t0
     QUERY_LOG.append((seconds, _query_label(sql)))
@@ -210,7 +217,7 @@ def _run(sql: str, params: tuple = ()) -> pd.DataFrame:
 @st.cache_data(ttl=30, show_spinner=False)
 def build_marker() -> str:
     """When the latest analysis build finished. Everything the pages read from the analysis
-    (and the schedule) changes only then, so those queries are cached until the next build."""
+    changes only then, so that is the version its query results are kept under."""
     try:
         df = _run("select max(finished_at)::text as at from analytics.build_log")
         return str(df["at"][0])
@@ -218,7 +225,26 @@ def build_marker() -> str:
         return ""
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def schedule_marker() -> str:
+    """The newest schedule loaded, and today's service date. Queries that read only the
+    schedule (gtfs.*) change when LTD publishes a new one, and a few of them with the day (which
+    services run in the coming days)."""
+    try:
+        df = _run("select max(feed_version_id)::text as fv from gtfs.feed_version")
+        return f"{df['fv'][0]} {service_today()}"
+    except psycopg.Error:
+        return ""
+
+
 _RAW_TABLES = re.compile(r"\brt\.")
+_ANALYSIS_TABLES = re.compile(r"\b(?:marts|intermediate|staging|analytics)\.")
+_SCHEDULE_TABLES = re.compile(r"\bgtfs\.")
+
+
+def _schedule_only(sql: str) -> bool:
+    """Does a query read the schedule (gtfs.*) and nothing an analysis build changes?"""
+    return bool(_SCHEDULE_TABLES.search(sql)) and not _ANALYSIS_TABLES.search(sql)
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -226,113 +252,182 @@ def _q_raw(sql: str, params: tuple) -> pd.DataFrame:
     return _run(sql, params)
 
 
-@st.cache_data(ttl=3600, show_spinner=False, max_entries=2000)
-def _q_built(sql: str, params: tuple, marker: str) -> pd.DataFrame:
-    return _run(sql, params)
+# The results of the queries visitors have asked for in the last day, each kept with the
+# version of the data it was computed from: the analysis build (build_marker) or, for a query
+# on the schedule alone, the schedule and the day (schedule_marker). A result from before the
+# latest build is still shown (for up to 40 minutes) while refresh_queries() recomputes it, so
+# a visitor waits for the database only on a question nobody has asked lately. See
+# eugene_bus_reliability/stale_cache.py.
+KEEP_QUERIES_HOURS = 24
+REFRESH_MAX_QUERIES = 400  # per build, most recently used first
+KEEP_QUERIES_MB = 150  # the site's container is limited to 700 MB (docker-compose.yml)
 
 
-# The analysis queries visitors have run recently (query and parameters -> when last used), so
-# warm_caches() can run them again as soon as a new analysis build lands: the next visitor then
-# finds them ready instead of waiting for the database.
-_RECENT_QUERIES: dict[tuple[str, tuple], float] = {}
-WARM_WITHIN_HOURS = 24
-WARM_MAX_QUERIES = 400
+def _frame_bytes(df: pd.DataFrame) -> int:
+    return int(df.memory_usage(index=True, deep=True).sum())
+
+
+_BUILT = StaleCache(
+    max_entries=3000,
+    max_stale_s=40 * 60,
+    max_unused_s=KEEP_QUERIES_HOURS * 3600,
+    max_size=KEEP_QUERIES_MB * 2 // 3 * 1_000_000,
+    size_of=_frame_bytes,
+)
+_SCHEDULE = StaleCache(
+    max_entries=1500,
+    max_stale_s=3600,
+    max_unused_s=KEEP_QUERIES_HOURS * 3600,
+    max_size=KEEP_QUERIES_MB // 3 * 1_000_000,
+    size_of=_frame_bytes,
+)
+_REFRESH = threading.Event()  # set when a visitor was given a result that is behind
+
+
+def _kept(sql: str) -> tuple[StaleCache, str]:
+    """The cache a query's result is kept in, and the version of the data it reads now."""
+    if _schedule_only(sql):
+        return _SCHEDULE, schedule_marker()
+    return _BUILT, build_marker()
+
+
+def _key(sql: str, params) -> tuple:
+    """A query and its parameters as a dictionary key (a list parameter, as arrays are passed,
+    can't be one as it is)."""
+
+    def frozen(v):
+        return tuple(frozen(x) for x in v) if isinstance(v, (list, tuple)) else v
+
+    return sql, frozen(params)
 
 
 def q(sql: str, params: tuple = ()) -> pd.DataFrame:
     """Run a read-only query and return a DataFrame. Queries on the raw realtime tables (rt.*)
-    are cached for 60 s; everything else until the next analysis build (at most an hour)."""
+    are cached for 60 s; the rest are kept from build to build (_BUILT and _SCHEDULE, above)."""
     if _RAW_TABLES.search(sql):
         return _q_raw(sql, params)
-    try:
-        _RECENT_QUERIES[(sql, params)] = time.time()
-    except TypeError:  # parameters that can't be a key (a list): not warmed
-        pass
-    return _q_built(sql, params, build_marker())
+    cache, version = _kept(sql)
+    key = _key(sql, params)
+    hit = cache.get(key, version)
+    if hit is None:
+        with cache.computing(key):
+            hit = cache.get(key, version)  # another visitor may have just computed it
+            if hit is None:
+                df = _run(sql, params)
+                cache.put(key, version, df, extra=(sql, params))
+                return df.copy()
+    df, current = hit
+    if not current:
+        _REFRESH.set()
+    return df.copy()  # callers add columns; the kept result must stay as computed
 
 
-def warm_caches() -> None:
-    """Forever, in a background thread: when a new analysis build finishes, re-run the queries
-    visitors used in the last day (most recent first) so their results are cached before anyone
-    asks. Started once per server by streamlit_app.py."""
-    warmed = None
-    load_warm_list()
+def clear_query_cache() -> None:
+    """Forget every kept result (app/selfcheck.py times the pages with nothing cached)."""
+    _BUILT.clear()
+    _SCHEDULE.clear()
+    st.cache_data.clear()
+
+
+def refresh_queries() -> None:
+    """Forever, in a background thread: bring the kept results up to the latest analysis build
+    (and schedule), one at a time so the database keeps room for visitors. For each build:
+    first, and without limit, the results a visitor has been shown from the earlier build
+    since it landed; then the most recently used of the rest, up to REFRESH_MAX_QUERIES (the
+    others are computed when someone next asks). It wakes when a visitor was given a result
+    that is behind, and every 20 s to notice a new build itself. Started once per server by
+    streamlit_app.py."""
+    load_query_list()
+    if len(_BUILT) or len(_SCHEDULE):  # a restarted site: compute the saved list at once
+        _REFRESH.set()
+    seen: dict[int, tuple[str, float, int]] = {}  # per cache: build, when noticed, budget left
     while True:
-        time.sleep(20)
+        _REFRESH.wait(timeout=20)
+        _REFRESH.clear()
         try:
-            marker = build_marker()
-            if marker == warmed or not marker:
-                continue
-            cutoff = time.time() - WARM_WITHIN_HOURS * 3600
-            for key, used in list(_RECENT_QUERIES.items()):
-                if used < cutoff:
-                    _RECENT_QUERIES.pop(key, None)
-            recent = sorted(_RECENT_QUERIES.items(), key=lambda kv: -kv[1])[:WARM_MAX_QUERIES]
-            t0 = time.monotonic()
-            for (sql, params), _ in recent:
-                if build_marker() != marker:  # a newer build landed meanwhile: start over
-                    break
-                try:
-                    _q_built(sql, params, marker)
-                except Exception:  # noqa: BLE001 — one failing query must not stop the rest
-                    pass
-                time.sleep(0.05)  # leave the database room for visitors
-            else:
-                warmed = marker
-                save_warm_list()
-                if recent:
-                    print(
-                        f"cache warmer: {len(recent)} queries ready for the build of {marker} "
-                        f"in {time.monotonic() - t0:.0f} s",
-                        flush=True,
-                    )
-        except Exception:  # noqa: BLE001 — keep warming on the next build
+            t0, n = time.monotonic(), 0
+            for cache, marker_now in ((_BUILT, build_marker), (_SCHEDULE, schedule_marker)):
+                marker = marker_now()
+                if not marker:
+                    continue
+                if seen.get(id(cache), ("",))[0] != marker:
+                    seen[id(cache)] = (marker, time.time(), REFRESH_MAX_QUERIES)
+                _, since, left = seen[id(cache)]
+                asked = cache.outdated(marker, used_since=since)
+                rest = [
+                    x for x in cache.outdated(marker, limit=left + len(asked)) if x not in asked
+                ]
+                for i, (key, (sql, params)) in enumerate(asked + rest[:left]):
+                    if marker_now() != marker:  # a newer build landed meanwhile: start over
+                        _REFRESH.set()
+                        break
+                    try:
+                        cache.put(key, marker, _run(sql, params))
+                        n += 1
+                    except Exception:  # noqa: BLE001 — one failing query must not stop the rest
+                        cache.failed(key, marker)
+                    if i >= len(asked):
+                        left -= 1
+                    time.sleep(0.05)
+                seen[id(cache)] = (marker, since, left)
+            if n:
+                save_query_list()
+                print(
+                    f"query refresher: {n} results brought up to date "
+                    f"in {time.monotonic() - t0:.0f} s; {len(_BUILT) + len(_SCHEDULE)} kept, "
+                    f"{(_BUILT.size() + _SCHEDULE.size()) / 1e6:.0f} MB",
+                    flush=True,
+                )
+        except Exception:  # noqa: BLE001 — try again at the next wake
             pass
 
 
-# The queries to keep warm, saved to disk (WARM_FILE, on a volume the site keeps across
-# updates), so a restarted site (after an update) warms them at once instead of waiting for
-# visitors to ask again, each paying for an empty cache.
+# The queries kept, saved to disk (WARM_FILE, on a volume the site keeps across updates), so a
+# restarted site computes them at once instead of making the first visitors wait for each.
 WARM_FILE = os.environ.get("WARM_FILE", "")
 
 
-def save_warm_list() -> None:
+def save_query_list() -> None:
     if not WARM_FILE:
         return
     try:
         tmp = WARM_FILE + ".tmp"
         with open(tmp, "wb") as f:
-            pickle.dump(dict(_RECENT_QUERIES), f)
+            pickle.dump(
+                [(extra, used) for c in (_BUILT, _SCHEDULE) for _, extra, used in c.used()], f
+            )
         os.replace(tmp, WARM_FILE)
     except Exception:  # noqa: BLE001 — a nicety: the site works without it
         pass
 
 
-def load_warm_list() -> None:
+def load_query_list() -> None:
     if not WARM_FILE or not os.path.exists(WARM_FILE):
         return
     try:
         with open(WARM_FILE, "rb") as f:
             saved = pickle.load(f)  # noqa: S301 — written by this app, on its own volume
-        for k, used in saved.items():
-            _RECENT_QUERIES.setdefault(k, used)
+        # a list of ((sql, params), last used); before this cache, a dict keyed by the query
+        items = saved.items() if isinstance(saved, dict) else saved
+        for (sql, params), used in items:
+            cache = _SCHEDULE if _schedule_only(sql) else _BUILT
+            cache.remember(_key(sql, params), (sql, params), used)
     except Exception:  # noqa: BLE001
         pass
 
 
-_WARMER: list[threading.Thread] = []
-_WARMER_LOCK = threading.Lock()
+_REFRESHER: list[threading.Thread] = []
+_REFRESHER_LOCK = threading.Lock()
 
 
-def start_cache_warmer() -> threading.Thread:
-    """Start warm_caches() once per server process (the pages it renders at start call this
-    too; they get the same thread)."""
-    with _WARMER_LOCK:
-        if not _WARMER:
-            t = threading.Thread(target=warm_caches, name="cache-warmer", daemon=True)
+def start_query_refresher() -> threading.Thread:
+    """Start refresh_queries() once per server process."""
+    with _REFRESHER_LOCK:
+        if not _REFRESHER:
+            t = threading.Thread(target=refresh_queries, name="query-refresher", daemon=True)
             t.start()
-            _WARMER.append(t)
-        return _WARMER[0]
+            _REFRESHER.append(t)
+        return _REFRESHER[0]
 
 
 @st.cache_data(ttl=10, show_spinner=False)
@@ -341,11 +436,128 @@ def q_live(sql: str, params: tuple = ()) -> pd.DataFrame:
     return _run(sql, params)
 
 
+# ------------------------------------------------------- cards and how they load ----
+
+
+def card(key: str | None = None):
+    """A bordered section that the site's CSS draws as a white card (static/site.css styles
+    the st-key-card_ class). The key, unless given, comes from the calling line, so it is
+    unique and stable."""
+    if key is None:
+        caller = sys._getframe(1)
+        name = re.sub(r"[^A-Za-z0-9]", "", Path(caller.f_code.co_filename).stem)
+        key = f"{name}_{caller.f_lineno}"
+    return st.container(border=True, key=f"card_{key}")
+
+
+# ------------------------------------------------- sections that load on their own ----
+# Every card on a page is a section() of its own. The page's script draws the title, the
+# filters and each card's frame at once; the cards then fetch their numbers side by side and
+# fill in as each is ready, instead of the whole page waiting on its slowest query. A choice
+# made inside a card (another route, another stop) redraws that card alone.
+class PageRun:
+    """One full draw of a page. The page's own script ends while its sections are still
+    loading, so the draw is timed to when the last of them has finished (log_page_view)."""
+
+    def __init__(self) -> None:
+        self.t0 = time.monotonic()
+        self.t_end: float | None = None
+        self.finished = threading.Event()
+        self._lock = threading.Lock()
+        self._open = 0
+        self._script_done = False
+
+    def opened(self) -> None:
+        with self._lock:
+            self._open += 1
+
+    def closed(self) -> None:
+        with self._lock:
+            self._open -= 1
+            self._check()
+
+    def script_done(self) -> None:
+        with self._lock:
+            self._script_done = True
+            self._check()
+
+    def _check(self) -> None:
+        if self._script_done and self._open <= 0 and not self.finished.is_set():
+            self.t_end = time.monotonic()
+            self.finished.set()
+
+    def milliseconds(self) -> int:
+        return int(1000 * ((self.t_end or time.monotonic()) - self.t0))
+
+
+def _section(func, run_every: str | None = None):
+    """func as a fragment that loads beside the others on a page's first draw, counted in the
+    PageRun it was started in."""
+
+    @functools.wraps(func)
+    def body(*args, _run: PageRun | None = None, **kwargs):
+        try:
+            func(*args, **kwargs)
+        finally:
+            if _run is not None:
+                _run.closed()  # (again when it redraws alone later: the run is long over)
+
+    fragment = st.fragment(body, run_every=run_every, parallel=True)
+
+    @functools.wraps(func)
+    def start(*args, **kwargs):
+        run = st.session_state.get("_page_run")
+        if run is not None:
+            run.opened()
+        return fragment(*args, _run=run, **kwargs)
+
+    return start
+
+
+def section(func):
+    """Decorator: a card (or other part of a page) that loads on its own. On the page's first
+    draw it runs beside the others; after that it redraws alone when a control inside it
+    changes, and with the rest when the page's filters change."""
+    return _section(func)
+
+
+def start_page_run() -> PageRun:
+    """Called by streamlit_app.py before a page's script runs."""
+    run = st.session_state["_page_run"] = PageRun()
+    return run
+
+
+def page_changed(page_key: tuple) -> None:
+    """Called by streamlit_app.py at the start of every full run with what the page is (its
+    address, and the stop or route it is about): on a new page, every part is drawn for the
+    first time, so loading() holds its place with a placeholder."""
+    if st.session_state.get("_drawn_page") != page_key:
+        st.session_state["_drawn_page"] = page_key
+        st.session_state["_drawn"] = set()
+
+
+def loading(key: str, height: int):
+    """`with loading("stop_chart", 400): ...fetch and draw...` Says that a chart or table is on
+    its way. The first time it is drawn on a page, a grey placeholder of about its height
+    holds its place while the block runs (shown only if that takes more than a moment), so the
+    visitor sees something is coming and the page doesn't jump when it arrives. When it is
+    drawn again (another period, another route), what it showed stays, dimmed, until the new
+    content replaces it (the [data-stale] rule in static/site.css). key: unique on the page."""
+    drawn = st.session_state.setdefault("_drawn", set())
+    if key not in drawn:
+        drawn.add(key)
+        return st.skeleton(height=height)
+    # the same slot the placeholder took, so the content keeps its position from draw to draw
+    st.empty()
+    return contextlib.nullcontext()
+
+
 # Every live view shows the data "as of" the newest message (data_now), not the wall clock,
-# so a page changes only when new data arrives, at the moment the countdown resets. Pages
-# check for new data every LIVE_CHECK_SECONDS; the marker itself is cached for 1 s.
+# so a page changes only when new data arrives, at the moment the countdown resets. A live part
+# of a page (live(), below) asks the server for new data every LIVE_CHECK_SECONDS; LTD's feed
+# changes about every POLL_SECONDS, so asking more often only redraws the same thing.
 POLL_SECONDS = 30
-LIVE_CHECK_SECONDS = 2
+LIVE_CHECK_SECONDS = 5
 
 
 @st.cache_data(ttl=1, show_spinner=False)
@@ -398,14 +610,14 @@ def _countdown_html() -> str:
     m = live_marker()
     if m["at"] is None or pd.isna(m["at"]):
         return (
-            "<div style='font-size:20px;font-weight:700;color:#b35c00;'>"
-            "Live · waiting for the first message from LTD's feed</div>"
+            "<div class='ebw-live'><span class='ebw-live-h' style='color:#b35c00'>"
+            "Live · waiting for the first message from LTD's feed</span></div>"
         )
     at = pd.Timestamp(m["at"])
     now = pd.Timestamp.now(tz="UTC")
     # The countdown reaches 0 when the page is expected to show the next data: one poll interval
     # after the last message, plus the page's pickup delay (it checks every LIVE_CHECK_SECONDS).
-    period = m["interval"] + 1.5  # measured: the page shows new data 0-3 s after it lands
+    period = m["interval"] + LIVE_CHECK_SECONDS / 2 + 0.5
     due = at + pd.Timedelta(seconds=period)
     left = int((due - now).total_seconds())
     done = max(0.0, min(100.0, 100 * (now - at).total_seconds() / period))
@@ -424,76 +636,70 @@ def _countdown_html() -> str:
             f"No new data from LTD for {int((now - at).total_seconds() // 60)} min",
             "#b35c00",
         )
-    # a small ring that fills up toward the next update, on one line with the text
-    # (CSS, not SVG: st.html's sanitiser removes inline SVG)
-    ring = (
-        "<span style='flex:none;display:inline-block;width:22px;height:22px;border-radius:50%;"
-        f"background:conic-gradient({colour} {done:.1f}%, #dce7f3 0);"
-        "-webkit-mask:radial-gradient(farthest-side,transparent calc(100% - 5px),#000 calc(100% - 4px));"
-        "mask:radial-gradient(farthest-side,transparent calc(100% - 5px),#000 calc(100% - 4px))'></span>"
+
+    def ms(t: pd.Timestamp) -> int:
+        return int(t.timestamp() * 1000)
+
+    # Drawn here as it stands now; from then on the visitor's browser counts down by itself
+    # (the ticker in static/site.js reads the times below), so an open page doesn't ask the
+    # server for a new line every second. data-now lets it allow for a browser clock that is
+    # off. The ring is CSS, not SVG: st.html's sanitiser removes inline SVG.
+    return (
+        f"<div class='ebw-live' data-at='{ms(at)}' data-due='{ms(due)}' data-now='{ms(now)}' "
+        f"style='--c:{colour};--done:{done:.1f}%'>"
+        "<span class='ebw-ring'></span>"
+        f"<span class='ebw-live-h'>{headline}</span>"
+        f"<span class='ebw-live-s'>LTD data from {local(at)} · next update due about "
+        f"{local(due)}</span></div>"
     )
-    return f"""<div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;margin:0 0 4px 0;">
-  {ring}<span style="font-size:16px;font-weight:700;color:{colour};">{headline}</span>
-  <span style="font-size:14px;color:#666;">LTD data from {local(at)} · next update due about {local(due)}</span>
-</div>"""
 
 
-@st.fragment(run_every="1s")
 def live_status_line() -> None:
     """A compact countdown to LTD's next update (a filling ring) and the time of the data."""
     st.html(_countdown_html())
 
 
-def stop_link(stop_id, name) -> str | None:
-    """A link to a stop's page, for LinkColumn (the text after # is what the cell shows)."""
+def live(func=None, *, every: int = LIVE_CHECK_SECONDS):
+    """Decorator: a part of a page that redraws itself as LTD's data arrives, checking every
+    `every` seconds (its queries are cached until the data changes, so a check that finds
+    nothing new costs no database work). On the page's first draw it loads beside the other
+    sections (section()). Its container's key (st-key-live_...) keeps it from dimming while it
+    redraws (static/site.css)."""
+
+    def decorate(f):
+        @functools.wraps(f)
+        def body(*args, **kwargs):
+            with st.container(key=f"live_{f.__name__}"):
+                f(*args, **kwargs)
+
+        return _section(body, run_every=f"{every}s")
+
+    return decorate if func is None else decorate(func)
+
+
+def stop_link(stop_id, name=None) -> str | None:
+    """The address of a stop's report card. With a name: for a LinkColumn, which shows the
+    text after the #."""
     if stop_id is None or pd.isna(stop_id):
         return None
-    return f"/stops?stop={quote(str(stop_id))}#{'' if name is None or pd.isna(name) else name}"
+    href = f"/stops?stop={quote(str(stop_id))}"
+    return href if name is None else f"{href}#{'' if pd.isna(name) else name}"
 
 
-def route_link(route_id, name) -> str | None:
-    """A link to a route's report card, for LinkColumn (the text after # is what the cell shows)."""
+def route_link(route_id) -> str | None:
+    """The address of a route's report card."""
     if route_id is None or pd.isna(route_id):
         return None
-    return f"/route?route={quote(str(route_id))}#{'' if name is None or pd.isna(name) else name}"
+    return f"/route?route={quote(str(route_id))}"
 
 
 # Links that open another page (a route's or a stop's report card) look like cards with an
-# arrow, never like the rounded buttons that change what the current page shows. Route cards are
-# edged in green, stop cards in blue, the same on every page; the arrow is the links' green. The cards fill whole rows: 7 routes
-# a row on a computer (LTD's 28 routes make 4 full rows), 4 stops (12 busy stops, 3 rows).
+# arrow, never like the rounded buttons that change what the current page shows. Route cards
+# are edged in green, stop cards in blue, the same on every page; the arrow is the links'
+# green. The cards fill whole rows: 7 routes a row on a computer (LTD's 28 routes make 4 full
+# rows), 4 stops (12 busy stops, 3 rows). Styled by the ebw-tile rules in static/site.css.
 ROUTE_TILE_COLOUR = ROUTE_COLOUR
 STOP_TILE_COLOUR = BRAND
-_TILE_CSS = (
-    "<style>.ebw-tiles { display: grid; gap: 0.5rem; }"
-    ".ebw-tiles.route { grid-template-columns: repeat(7, minmax(0, 1fr)); }"
-    ".ebw-tiles.stop { grid-template-columns: repeat(4, minmax(0, 1fr)); }"
-    "@media (max-width: 1100px) { .ebw-tiles.route { grid-template-columns: repeat(4, minmax(0, 1fr)); }"
-    " .ebw-tiles.stop { grid-template-columns: repeat(3, minmax(0, 1fr)); } }"
-    "@media (max-width: 800px) { .ebw-tiles.stop { grid-template-columns: repeat(2, minmax(0, 1fr)); } }"
-    "@media (max-width: 640px) { .ebw-tiles.route { grid-template-columns: repeat(2, minmax(0, 1fr)); }"
-    " .ebw-tiles.stop { grid-template-columns: minmax(0, 1fr); } }"
-    ".ebw-tile { display: flex; align-items: center; gap: 0.5rem; padding: 0.45rem 0.65rem;"
-    " border: 1px solid #cfd6de; border-left: 4px solid var(--edge); border-radius: 6px;"
-    " background: #fff; color: #262730; text-decoration: none; line-height: 1.25; min-width: 0; }"
-    ".ebw-tile { transition: background-color 0.12s, box-shadow 0.12s, transform 0.12s; }"
-    ".ebw-tile:hover { background: #f1f5f8; border-color: var(--edge);"
-    " box-shadow: 0 3px 8px rgba(20, 30, 45, 0.14); transform: translateY(-1px); }"
-    ".ebw-tile:active { box-shadow: 0 1px 2px rgba(20, 30, 45, 0.16); transform: translateY(1px); }"
-    ".ebw-tile:focus-visible { outline: 3px solid rgba(31, 95, 158, 0.45); outline-offset: 2px; }"
-    ".ebw-tile .ebw-go { transition: transform 0.12s; }"
-    ".ebw-tile:hover .ebw-go { transform: translateX(3px); }"
-    ".ebw-tile b { font-size: 1rem; }"
-    ".ebw-tile > span:first-child { min-width: 0; overflow: hidden; }"
-    ".ebw-tile small { display: block; color: #666; font-size: 0.85rem; white-space: nowrap;"
-    " overflow: hidden; text-overflow: ellipsis; }"
-    # a long stop name wraps (all tiles in a row grow together) rather than hiding the number
-    ".ebw-tile .ebw-one { display: block; overflow-wrap: anywhere; }"
-    ".ebw-tile .ebw-code { color: #666; font-weight: 400; white-space: nowrap; }"
-    f".ebw-tile .ebw-go {{ margin-left: auto; color: {GO_COLOUR}; font-weight: 700;"
-    " font-size: 1.05rem; }"
-    "</style>"
-)
 
 
 def with_filters(href: str, qs: str) -> str:
@@ -515,7 +721,7 @@ def nav_tiles(items: list[tuple[str, str]], kind: str) -> None:
         f"<span>{inner}</span><span class='ebw-go'>→</span></a>"
         for href, inner in items
     )
-    st.html(f"{_TILE_CSS}<div class='ebw-tiles {kind}' style='--edge:{edge}'>{tiles}</div>")
+    st.html(f"<div class='ebw-tiles {kind}' style='--edge:{edge}'>{tiles}</div>")
 
 
 def route_tiles(routes: pd.DataFrame) -> None:
@@ -564,7 +770,7 @@ def stop_tiles(stops: pd.DataFrame, show_code: bool = True) -> None:
 
 def back_button(label: str, page: str | None = None, on_click=None) -> None:
     """The way back from a report card to the list of every route or stop: an outlined button
-    above the title (styled by its st-key-backlink container in streamlit_app.py). A page link
+    above the title (styled by its st-key-backlink container in static/site.css). A page link
     when the list is another page, a button (with on_click) when it is the same page."""
     with st.container(key=f"backlink_{re.sub(r'[^a-z]', '', label.lower())}"):
         if page:
@@ -573,23 +779,10 @@ def back_button(label: str, page: str | None = None, on_click=None) -> None:
             st.button(label, on_click=on_click)
 
 
-def col_route(label: str = "Route"):
-    return st.column_config.LinkColumn(
-        label, display_text=r"#(.*)$", help="Opens this route's report card (in a new tab)."
-    )
-
-
 # The site's two measures of reliability, everywhere the same words (RANGE_HELP is below):
 #   Typical bus    — the median minutes behind the timetable (negative = early)
 #   8 in 10 buses  — the 10th to 90th percentile of the same, as a range
 TYPICAL_HELP = "Median minutes behind the timetable: half the buses were later than this, half earlier. Negative = early."
-
-
-def col_typical(label: str = "Typical bus vs timetable", max_minutes: float = 5.0):
-    """Typical minutes late, drawn as a bar from 0 (on schedule) up to max_minutes."""
-    return st.column_config.ProgressColumn(
-        label, format="%.1f min", min_value=0.0, max_value=float(max_minutes), help=TYPICAL_HELP
-    )
 
 
 def col_stop(label: str = "Stop"):
@@ -702,10 +895,8 @@ def hex_to_rgb(h: str) -> list[int]:
 
 @st.cache_data(ttl=300, show_spinner=False)
 def marts_ready() -> bool:
-    df = q(
-        "select count(*) as n from information_schema.tables where table_schema = 'marts' and table_name = 'fct_stop_events'"
-    )
-    return int(df["n"][0]) > 0
+    """Has the analysis been built at least once?"""
+    return bool(q("select to_regclass('marts.fct_stop_events') is not null as ok")["ok"][0])
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -830,14 +1021,18 @@ def not_counted() -> bool:
         return False
 
 
-def log_page_view(page: str, load_ms: int | None = None) -> None:
+def log_page_view(page: str, run: PageRun | None = None) -> None:
     """Count a page view in site.page_view: the time, the page (with the stop or route
     chosen on it), phone or computer, a random id for this browser tab's session (visits), and
     a visitor code that stays the same for this browser all day (visitors per day, as WordPress
     stats count them): the browser's internet address and type mixed with a random value that
     changes daily (site.visitor_salt) and is deleted the next day. The address itself is never
-    stored. Logged once per page and choice, not on every rerun; never interrupts the page. Not
-    at all for a browser that asked not to be counted (not_counted())."""
+    stored. With it, how long the page took to draw on the server: `run`, timed to when the
+    last of the page's sections finished. Logged once per page and choice, not on every rerun;
+    never interrupts the page. Not at all for a browser that asked not to be counted
+    (not_counted())."""
+    if run is not None:
+        run.script_done()
     if not_counted():
         return
     try:
@@ -863,6 +1058,10 @@ def log_page_view(page: str, load_ms: int | None = None) -> None:
     today = f"(now() at time zone '{LOCAL_TZ}')::date"
 
     def insert() -> None:
+        load_ms = None
+        if run is not None:
+            run.finished.wait(timeout=60)
+            load_ms = run.milliseconds()
         try:
             with psycopg.connect(DATABASE_URL, connect_timeout=3) as conn:
                 # the site's login is read-only by default; these tables take writes
@@ -884,7 +1083,8 @@ def log_page_view(page: str, load_ms: int | None = None) -> None:
         except Exception:  # noqa: BLE001 — a missing table or a busy database is ignored
             pass
 
-    # in the background: the visitor's page doesn't wait for the count
+    # in the background: the visitor's page doesn't wait for the count (which itself waits for
+    # the page's sections, to time them)
     threading.Thread(target=insert, daemon=True).start()
 
 
@@ -1179,18 +1379,6 @@ def late_minutes(seconds: pd.Series) -> pd.Series:
     return pd.to_numeric(seconds, errors="coerce") / 60
 
 
-def share_pct(num, den) -> pd.Series:
-    """Element-wise num/den as a percentage 0-100 (missing where den is 0)."""
-    num = pd.to_numeric(pd.Series(num), errors="coerce").reset_index(drop=True)
-    den = pd.to_numeric(pd.Series(den), errors="coerce").reset_index(drop=True)
-    return (100 * num / den.where(den > 0)).astype(float)
-
-
-def hour_time(h) -> dtime | None:
-    """Hour of day 0-23 -> a clock time, so an hour column sorts 5 am before 5 pm."""
-    return None if h is None or pd.isna(h) else dtime(int(h) % 24)
-
-
 def col_time(label: str, help: str | None = None):
     return st.column_config.DatetimeColumn(label, format="h:mm a", timezone=LOCAL_TZ, help=help)
 
@@ -1201,10 +1389,6 @@ def col_ago(label: str = "Ago"):
 
 def col_date(label: str, help: str | None = None):
     return st.column_config.DateColumn(label, format="MMM D, YYYY", help=help)
-
-
-def col_hour(label: str = "Hour", help: str | None = None):
-    return st.column_config.TimeColumn(label, format="h a", help=help)
 
 
 def col_late(label: str = "Min late (vs timetable)", help: str | None = None):
@@ -1219,36 +1403,18 @@ def col_minutes(label: str, fmt: str = "%.0f min", help: str | None = None):
     return st.column_config.NumberColumn(label, format=fmt, help=help)
 
 
-def col_pct(label: str, help: str | None = None, bar: bool = False):
-    if bar:
-        return st.column_config.ProgressColumn(
-            label, format="%.0f%%", min_value=0, max_value=100, help=help
-        )
-    return st.column_config.NumberColumn(label, format="%.0f%%", help=help)
-
-
 def col_count(label: str, help: str | None = None):
     return st.column_config.NumberColumn(label, format="localized", help=help)
 
 
-def line_colours(key: str, shown: list[str]) -> dict[str, str]:
-    """A colour for each line shown on one chart (ALL_ROUTES is always BRAND): a line keeps the
-    colour it got when switched on for as long as it stays on, and two lines on the chart never
-    share one (up to len(LINE_COLOURS) lines). `key`: the chart's line buttons."""
-    held: dict[str, int] = st.session_state.setdefault(f"_colours_{key}", {})
-    for k in list(held):
-        if k not in shown:
-            del held[k]
-    for k in shown:
-        if k != ALL_ROUTES and k not in held:
-            free = [i for i in range(len(LINE_COLOURS)) if i not in held.values()]
-            held[k] = free[0] if free else len(held) % len(LINE_COLOURS)
-    return {ALL_ROUTES: BRAND} | {k: LINE_COLOURS[i] for k, i in held.items()}
-
-
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
 def collection_start() -> date | None:
-    df = q("select min(fetched_at at time zone %s)::date as d from rt.fetch", (LOCAL_TZ,))
-    return df["d"][0]
+    """The first day of collection (the day of the first message stored)."""
+    df = _run(
+        "select (fetched_at at time zone %s)::date as d from rt.fetch order by fetch_id limit 1",
+        (LOCAL_TZ,),
+    )
+    return None if df.empty else df["d"][0]
 
 
 # -------------------------------------------------------------- formatting ----
@@ -1312,13 +1478,6 @@ def fmt_delay(seconds) -> str:
         return "on time"
     txt = f"{m:.1f}" if m < 9.95 else f"{m:.0f}"
     return f"{txt} min {'late' if s > 0 else 'early'}"
-
-
-def fmt_minutes(seconds) -> str:
-    if seconds is None or pd.isna(seconds):
-        return "—"
-    m = float(seconds) / 60
-    return f"{m:.1f} min".replace(".0 min", " min")
 
 
 def fmt_pct(num, den) -> str:
@@ -1389,27 +1548,21 @@ def _keep_one(key: str) -> None:
         st.session_state[key] = st.session_state.get(f"_{key}")
 
 
+DEFAULT_PERIOD = "30d"  # long enough that one odd day doesn't dominate, recent enough to
+# follow timetable changes
+
+
 def page_filters() -> tuple[date, str | None]:
-    """Compact filter rows under the page title. Returns (start_date, day filter), where the
-    day filter is None, 'weekday', 'saturday', 'sunday', or 'dow:N' for one weekday (1 = Monday).
-    Turn it into SQL with day_sql(). The choice follows the visitor from page to page and is
-    kept in the page's address, so a shared or bookmarked link opens with it."""
-    c1, c2 = st.columns([1, 1])
-    # the default is the last 30 days: long enough that one odd day doesn't dominate, recent
-    # enough to follow timetable changes
-    DEFAULT_PERIOD = "30d"
+    """The period and days the page's numbers cover: (start_date, day filter), where the day
+    filter is None, 'weekday', 'saturday', 'sunday', or 'dow:N' for one weekday (1 = Monday).
+    Turn them into SQL with since_sql() and day_sql().
+
+    Draws nothing: the choice is read from the filter buttons' state, so a page can read it
+    first and draw the buttons (filter_buttons) wherever they belong, after the cards that
+    follow them if need be. The choice follows the visitor from page to page and is kept in the
+    page's address, so a shared or bookmarked link opens with it."""
     _remembered("f_period", "period", list(PERIODS), DEFAULT_PERIOD)
-    period = (
-        c1.segmented_control(
-            "Period",
-            list(PERIODS),
-            format_func=PERIODS.get,
-            key="f_period",
-            on_change=_keep_one,
-            args=("f_period",),
-        )
-        or DEFAULT_PERIOD
-    )
+    period = st.session_state.get("f_period") or DEFAULT_PERIOD
     # "last 7 days" is today and the 6 days before it, as in marts.mart_lateness
     start = (
         {
@@ -1420,30 +1573,12 @@ def page_filters() -> tuple[date, str | None]:
         or date(2000, 1, 1)
     )
     _remembered("f_days", "days", list(DAY_CHOICES), "all")
-    day = (
-        c2.segmented_control(
-            "Days",
-            list(DAY_CHOICES),
-            format_func=DAY_CHOICES.get,
-            key="f_days",
-            on_change=_keep_one,
-            args=("f_days",),
-        )
-        or "all"
-    )
+    day = st.session_state.get("f_days") or "all"
     wt = None if day == "all" else day
     one = None
     if wt == "weekday":
-        dows = ["all", *WEEKDAYS]
-        _remembered("f_dow", "weekday", dows, "all")
-        one = c2.segmented_control(
-            "Which weekday",
-            dows,
-            format_func=lambda d: "All weekdays" if d == "all" else d,
-            key="f_dow",
-            on_change=_keep_one,
-            args=("f_dow",),
-        )
+        _remembered("f_dow", "weekday", ["all", *WEEKDAYS], "all")
+        one = st.session_state.get("f_dow")
         if one in WEEKDAYS:
             wt = f"dow:{WEEKDAYS.index(one) + 1}"
     # remember the choice for the next page, and show it in the address
@@ -1461,6 +1596,37 @@ def page_filters() -> tuple[date, str | None]:
         else:
             st.query_params.pop(param, None)
     return start, wt
+
+
+def filter_buttons() -> None:
+    """The period and days buttons everything on the page follows (page_filters() reads
+    them), in a compact row."""
+    c1, c2 = st.columns([1, 1])
+    c1.segmented_control(
+        "Period",
+        list(PERIODS),
+        format_func=PERIODS.get,
+        key="f_period",
+        on_change=_keep_one,
+        args=("f_period",),
+    )
+    c2.segmented_control(
+        "Days",
+        list(DAY_CHOICES),
+        format_func=DAY_CHOICES.get,
+        key="f_days",
+        on_change=_keep_one,
+        args=("f_days",),
+    )
+    if st.session_state.get("_f_days") == "weekday":
+        c2.segmented_control(
+            "Which weekday",
+            ["all", *WEEKDAYS],
+            format_func=lambda d: "All weekdays" if d == "all" else d,
+            key="f_dow",
+            on_change=_keep_one,
+            args=("f_dow",),
+        )
 
 
 def days_suffix() -> str:
@@ -1493,7 +1659,7 @@ def _mirror(name: str) -> None:
 def filters_again() -> None:
     """The page's period and days buttons again, further down a long page: they show what
     everything below follows, and change it from here (the same choice as at the top)."""
-    with st.container(key="filters_again"):  # styled in streamlit_app.py
+    with st.container(key="filters_again"):  # styled in static/site.css
         c1, c2 = st.columns([1, 1])
         for name in ("period", "days", "dow"):
             st.session_state[f"f2_{name}"] = st.session_state.get(f"_f_{name}")
@@ -1538,6 +1704,22 @@ def filter_query() -> str:
         if day == "weekday" and one in WEEKDAYS:
             parts.append(f"weekday={one}")
     return "&".join(parts)
+
+
+LOCAL_TODAY_SQL = f"(now() at time zone '{LOCAL_TZ}')::date"
+# today's service date: trips after midnight count to the day before until 3 am
+SERVICE_TODAY_SQL = f"((now() at time zone '{LOCAL_TZ}') - interval '3 hours')::date"
+
+
+def since_sql(start: date, col: str = "service_date") -> str:
+    """SQL condition for "col is within the page's period". The rolling periods are written
+    from their name (today minus 29 days, worked out by the database) rather than as today's
+    date, so the query is the same tomorrow: its kept result is then brought up to date in the
+    background (q) instead of every page starting cold each morning. All data: from `start`."""
+    days = {"7d": 6, "30d": 29}.get(period_key(start))
+    if days is not None:
+        return f"{col} >= {LOCAL_TODAY_SQL} - {days}"
+    return f"{col} >= date '{start:%Y-%m-%d}'"
 
 
 def day_sql(
@@ -1686,8 +1868,8 @@ def recomputing_note() -> None:
 
 def route_rank(start: date, wt: str | None) -> pd.DataFrame:
     """Every route's record for a period (all its stops): the report-card table on Routes
-    and the comparison on each route's page. worst_hour / worst_delay_s: the hour of day when
-    the typical bus on the route ran latest, and how late (hours with at least 10 arrivals)."""
+    and the Overview. worst_hour / worst_delay_s: the hour of day when the typical bus on the
+    route ran latest, and how late (hours with at least 10 arrivals)."""
     r = lateness(start, wt, "route")
     if r.empty:
         return r
@@ -1698,10 +1880,11 @@ def route_rank(start: date, wt: str | None) -> pd.DataFrame:
         .drop_duplicates("route_id")[["route_id", "hour_local", "median_delay_s"]]
         .rename(columns={"hour_local": "worst_hour", "median_delay_s": "worst_delay_s"})
     )
-    out = r.rename(columns={"median_delay_s": "median_delay"}).merge(
-        worst, on="route_id", how="left"
+    return (
+        r.merge(worst, on="route_id", how="left")
+        .sort_values("median_delay_s")
+        .reset_index(drop=True)
     )
-    return out.sort_values("median_delay").reset_index(drop=True)
 
 
 def worst_hour_label(hour, delay_s) -> str:
@@ -1711,10 +1894,29 @@ def worst_hour_label(hour, delay_s) -> str:
     return f"{hour_label(int(hour))} ({fmt_delay(delay_s)})"
 
 
+@section
+def every_route_card(start: date, wt: str | None, period: str, key: str) -> None:
+    """'Every route': each route's record for the page's period in one sortable table, every
+    row opening the route's report card (the Overview and the Routes page)."""
+    with card(key):
+        st.subheader(
+            f"Every route{days_suffix()}",
+            help=f"{period[0].upper() + period[1:]}, every stop. Click a column heading to "
+            "sort, again to reverse.",
+        )
+        with loading(key, 560):
+            rank = route_rank(start, wt)
+            if not rank.empty:
+                route_table(rank, start, key=key)
+            elif lateness(start, None, "overall").empty:
+                recomputing_note()
+            else:
+                st.info("No scored arrivals in the selected period yet.")
+
+
 def route_table(rank: pd.DataFrame, start: date, key: str) -> None:
     """Every route in one sortable, clickable table (rows from route_rank()), by route number:
-    on time, typical bus, the 8-in-10 range, the latest hour of the day, today so far, and the
-    arrivals behind each row."""
+    minutes off, the typical bus, the 8-in-10 range, the latest hour of the day, today so far."""
     routes = routes_by_service()
     long_names = dict(
         zip(routes["route_id"].astype(str), routes["route_long_name"].fillna(""), strict=False)
@@ -1730,13 +1932,13 @@ def route_table(rank: pd.DataFrame, start: date, key: str) -> None:
         today = today_of.get(rid)
         rows.append(
             {
-                "href": route_link(r.route_id, r.route_short_name).split("#")[0],
+                "href": route_link(r.route_id),
                 "hover": f"Route {r.route_short_name}: {int(r.n):,} arrivals measured since "
                 f"{fmt_date(start)}",
                 "route": r.route_short_name,
                 "name": long_names.get(rid, ""),
                 **range_fields(
-                    r.p10_delay_s, r.median_delay, r.p90_delay_s, lo, hi, r.mean_abs_delay_s
+                    r.p10_delay_s, r.median_delay_s, r.p90_delay_s, lo, hi, r.mean_abs_delay_s
                 ),
                 "worst": worst_hour_label(r.worst_hour, r.worst_delay_s),
                 # in the order of the service day: 5 am first, after midnight last
@@ -1813,38 +2015,12 @@ PREDICTION_OFF_NOTE = (
 ALL_ROUTES = ""
 
 
-# The minutes-off thresholds (seconds) the prediction marts keep running counts for (n_le_15s,
-# ...): the same list as dbt/macros/error_counts.sql.
-ERROR_THRESHOLDS = [15, 30, 45, 60, 90, 120, 150, 180, 240, 300, 360, 480, 600, 900]
-ERROR_COUNT_SUMS = ", ".join(f"sum(n_le_{t}s) as n_le_{t}s" for t in ERROR_THRESHOLDS)
-
-
-def off_percentile(row, share: float) -> float | None:
-    """Minutes off (in minutes) that `share` of the arrivals in a prediction_off() row came
-    within, read off its running counts (straight-line between thresholds). None without the
-    counts; the last threshold when more than that are further off."""
-    n = row.get("n")
-    if n is None or pd.isna(n) or not n or f"n_le_{ERROR_THRESHOLDS[0]}s" not in row:
-        return None
-    want = share * float(n)
-    prev_t, prev_c = 0.0, 0.0
-    for t in ERROR_THRESHOLDS:
-        c = row.get(f"n_le_{t}s")
-        if c is None or pd.isna(c):
-            return None
-        c = float(c)
-        if c >= want:
-            frac = 0.0 if c == prev_c else (want - prev_c) / (c - prev_c)
-            return (prev_t + frac * (t - prev_t)) / 60
-        prev_t, prev_c = float(t), c
-    return ERROR_THRESHOLDS[-1] / 60
-
-
 def prediction_off(start: date, wt: str | None) -> pd.DataFrame:
-    """Average minutes off for the prediction at each distance (basis 'sign', ahead_min 1-15)
-    and for the timetable (basis 'timetable'), all stops, every route together (route_id null)
-    and each route, for the page's period and days (marts.mart_prediction_daily). Empty while
-    the analysis is being rebuilt."""
+    """How far off the predictions were at each distance (basis 'sign', ahead_min 1-15) and the
+    timetable (basis 'timetable'), all stops, every route together (route_id null) and each
+    route, for the page's period and days (marts.mart_prediction_daily): n, the average
+    minutes off, and the signed running counts the typical bus and the 8 in 10 are read from
+    (eugene_bus_reliability/signed.py). Empty while the analysis is being rebuilt."""
     clause, params = day_sql(wt)
     try:
         return q(
@@ -1852,90 +2028,15 @@ def prediction_off(start: date, wt: str | None) -> pd.DataFrame:
             select basis, ahead_min,
                    case when grouping(route_id) = 0 then route_id end as route_id,
                    sum(n) as n, sum(sum_abs_s)::float8 / nullif(sum(n), 0) as mean_abs_s,
-                   {ERROR_COUNT_SUMS}, {SIGNED_COUNT_SUMS}
+                   {SIGNED_COUNT_SUMS}
             from marts.mart_prediction_daily
-            where service_date >= %s {clause}
+            where {since_sql(start)} {clause}
             group by grouping sets ((basis, ahead_min), (basis, ahead_min, route_id))
             """,
-            (start, *params),
+            params,
         )
     except Exception:  # noqa: BLE001 — the mart is being rebuilt
         return pd.DataFrame()
-
-
-def _prediction_stop_rows(
-    where: str, params: tuple, key: str, keys: list[str] | None, start: date, wt: str | None
-) -> pd.DataFrame:
-    """prediction_off()'s rows from marts.mart_prediction_stop_daily for the rows matching
-    `where`: everything together (route_id null) and each value of `key` (in the route_id
-    column, so countdown_off_chart draws it), only those in `keys` when given. Empty while the
-    analysis is being rebuilt."""
-    clause, wt_params = day_sql(wt)
-    only = "" if keys is None else f"having grouping({key}) = 1 or {key} = any(%s)"
-    try:
-        return q(
-            f"""
-            select basis, ahead_min, case when grouping({key}) = 0 then {key} end as route_id,
-                   sum(n) as n, sum(sum_abs_s)::float8 / nullif(sum(n), 0) as mean_abs_s,
-                   {ERROR_COUNT_SUMS}, {SIGNED_COUNT_SUMS}
-            from marts.mart_prediction_stop_daily
-            where {where} and service_date >= %s {clause}
-            group by grouping sets ((basis, ahead_min), (basis, ahead_min, {key}))
-            {only}
-            """,
-            (*params, start, *wt_params, *(() if keys is None else (list(keys) or ["-"],))),
-        )
-    except Exception:  # noqa: BLE001 — the mart is being rebuilt (or not built yet)
-        return pd.DataFrame()
-
-
-def countdown_off_at_stop(stop_id: str, start: date, wt: str | None) -> pd.DataFrame:
-    """prediction_off() for one stop: all its routes together and each route, for the page's
-    period and days."""
-    return _prediction_stop_rows("stop_id = %s", (stop_id,), "route_id", None, start, wt)
-
-
-def countdown_off_on_route(
-    route_id: str, direction: int | None, start: date, wt: str | None, stop_ids: list[str]
-) -> pd.DataFrame:
-    """prediction_off() along one route (in one direction): every stop together and each stop
-    asked for (its stop_id in the route_id column), for the page's period and days."""
-    if direction is None:
-        return _prediction_stop_rows("route_id = %s", (route_id,), "stop_id", stop_ids, start, wt)
-    return _prediction_stop_rows(
-        "route_id = %s and direction_id = %s", (route_id, direction), "stop_id", stop_ids, start, wt
-    )
-
-
-def busiest_route(df: pd.DataFrame) -> str | None:
-    """The route with the most bus arrivals measured in a prediction_off() result."""
-    tt = df[(df["basis"] == "timetable") & df["route_id"].notna()]
-    return None if tt.empty else str(tt.sort_values("n").iloc[-1]["route_id"])
-
-
-def route_toggles(
-    route_ids: list[str],
-    names: dict[str, str],
-    default: list[str],
-    key: str,
-    all_label: str = "All routes",
-) -> list[str]:
-    """Buttons to switch lines on and off: every route together (ALL_ROUTES) first, then each
-    route by number; any number at once. Returns the keys switched on."""
-    ids = sorted(route_ids, key=lambda r: (len(names.get(r, r)), names.get(r, r)))
-    options = [ALL_ROUTES, *ids]
-    if key not in st.session_state:
-        st.session_state[key] = [k for k in default if k in options] or [ALL_ROUTES]
-    with st.container(key=f"rp_{key}"):
-        picked = st.pills(
-            "Routes",
-            options,
-            selection_mode="multi",
-            format_func=lambda r: all_label if r == ALL_ROUTES else names.get(r, r),
-            key=key,
-            label_visibility="collapsed",
-        )
-    return [k for k in options if k in (picked or [])]
 
 
 def countdown_off_chart(
@@ -2078,8 +2179,6 @@ def countdown_off_chart(
 
 
 ON_TIME_LINE = "#4b5563"
-# the printed timetable on the prediction charts: the same reference, drawn the same way
-TIMETABLE_LINE = ON_TIME_LINE
 
 # One look for every chart on the site: line weights, the grey of comparison lines, and (in
 # show_chart) the text sizes and behaviour.
@@ -2271,25 +2370,6 @@ def band_runs(
             )
 
 
-def lateness_chart(
-    hourly: pd.DataFrame,
-    label: str,
-    color: str = BRAND,
-    reference: pd.DataFrame | None = None,
-    reference_label: str = "all routes",
-    min_n: int = MIN_TYPICAL,
-) -> go.Figure | None:
-    """Typical minutes late by hour of day with the range 8 in 10 buses fall in, from rows with
-    hour_local, n, median_delay_s, p10_delay_s, p90_delay_s (and n_days). reference, if given,
-    is drawn as a grey comparison line. One line of hourly_lines_chart()."""
-    return hourly_lines_chart(
-        [{"label": label, "df": hourly, "color": color}],
-        reference=reference,
-        reference_label=reference_label,
-        min_n=min_n,
-    )
-
-
 def hourly_lines_chart(
     lines: list[dict],
     reference: pd.DataFrame | None = None,
@@ -2405,104 +2485,11 @@ def hourly_lines_chart(
     return fig
 
 
-# the help text of the hour-by-hour charts on the report cards, where lines can be compared
-LINES_HELP = (
-    "Against the printed timetable, by the hour the bus was scheduled. Each line is the typical "
-    "bus (the median); below the dashed line = early. With one line showing, the shaded band is "
-    "where 8 in 10 of its buses fell. {choose} An hour needs 5 arrivals to show. Hover a point "
-    "for the numbers."
-)
 # the most a report card's table (every route at a stop, every stop on a route) takes up before
 # it scrolls within itself, so a long one doesn't push the rest of the page down
 REPORT_TABLE_HEIGHT = 360
 # every bus at every stop: the name of that line wherever a chart shows it
 NETWORK = "all routes and stops"
-
-HOURLY_LINES_SQL = """
-    select {key} as key, hour_local, count(*) as n,
-           percentile_cont(0.5) within group (order by delay_s) as median_delay_s,
-           percentile_cont(0.1) within group (order by delay_s) as p10_delay_s,
-           percentile_cont(0.9) within group (order by delay_s) as p90_delay_s,
-           count(distinct service_date) as n_days
-    from marts.fct_stop_events
-    where status is not null and service_date >= %s {where}
-    group by grouping sets ((hour_local), ({key}, hour_local))
-"""
-
-
-def hourly_by(key: str, where: str, params: tuple, start: date, wt: str | None) -> pd.DataFrame:
-    """Lateness by hour from fct_stop_events for the page's period and days, for everything
-    matching `where` together (key '' in the result) and for each value of `key` (a column or
-    SQL expression), so a chart can draw any of them as lines."""
-    clause, wt_params = day_sql(wt)
-    df = q(
-        HOURLY_LINES_SQL.format(key=key, where=f"{clause} {where}"),
-        (start, *wt_params, *params),
-    )
-    df["key"] = df["key"].astype(object).where(df["key"].notna(), ALL_ROUTES).astype(str)
-    for c in ("median_delay_s", "p10_delay_s", "p90_delay_s"):
-        df[c] = df[c].astype(float)
-    return df
-
-
-def line_choice(
-    options: list[str],
-    labels: dict[str, str],
-    default: list[str],
-    key: str,
-    all_label: str,
-    many: bool = False,
-) -> list[str]:
-    """Switch lines on and off: everything together (ALL_ROUTES) first, then each option, any
-    number at once. A row of buttons for a handful of options (routes at a stop); a searchable
-    list to add from when there are many (stops along a route). Returns the keys switched
-    on, in the order given."""
-    opts = [ALL_ROUTES, *dict.fromkeys(options)]  # once each (a loop route passes a stop twice)
-    if key not in st.session_state:
-        st.session_state[key] = [k for k in default if k in opts] or [ALL_ROUTES]
-    else:
-        st.session_state[key] = [k for k in st.session_state[key] if k in opts]
-
-    def fmt(k: str) -> str:
-        return all_label if k == ALL_ROUTES else labels.get(k, k)
-
-    if many:
-        picked = st.multiselect(
-            "Lines to show",
-            opts,
-            format_func=fmt,
-            key=key,
-            placeholder="Add stops to compare (type to search)",
-            label_visibility="collapsed",
-        )
-    else:
-        with st.container(key=f"rp_{key}"):
-            picked = st.pills(
-                "Lines to show",
-                opts,
-                selection_mode="multi",
-                format_func=fmt,
-                key=key,
-                label_visibility="collapsed",
-            )
-    return [k for k in opts if k in (picked or [])]
-
-
-def one_choice(
-    options: list[str], labels: dict[str, str], key: str, all_label: str, label: str
-) -> str:
-    """Pick one line to show, from a list you can type into to search: everything together
-    (ALL_ROUTES, the default) first, then each option. Choosing another replaces the one shown.
-    Returns the key chosen."""
-    opts = [ALL_ROUTES, *dict.fromkeys(options)]
-    if st.session_state.get(key) not in opts:
-        st.session_state[key] = ALL_ROUTES
-    return st.selectbox(
-        label,
-        opts,
-        format_func=lambda k: all_label if k == ALL_ROUTES else labels.get(k, k),
-        key=key,
-    )
 
 
 def _weighted_median(values: pd.Series, weights: pd.Series) -> float:
@@ -2542,8 +2529,8 @@ def trend_chart(scope_where: dict, wt: str | None = None, start: date | None = N
             "select service_date as d, n, median_delay_s as median_delay, p10_delay_s as p10, "
             "p90_delay_s as p90 "
             f"from marts.mart_trend_daily where {' and '.join(conds)} and n >= 5 {day_clause} "
-            "and service_date >= %s order by 1",
-            (*params, *day_params, start or date(2000, 1, 1)),
+            f"{'and ' + since_sql(start) if start else ''} order by 1",
+            (*params, *day_params),
         )
     except Exception:  # noqa: BLE001 — the table is being rebuilt
         daily = pd.DataFrame()
@@ -2652,45 +2639,63 @@ def stops_with_numbers(per: pd.DataFrame) -> pd.DataFrame:
     return per[per["n"] >= 20].sort_values("stop_name")
 
 
+@section
 def every_stop_card(
-    enough: pd.DataFrame, period: str, key: str = "every_stop", limit: int | None = None
+    start: date, wt: str | None, period: str, key: str = "every_stop", limit: int | None = None
 ) -> None:
-    """'Every stop': every stop (stops_with_numbers()) in a sortable table, each
-    row opening the stop's report card, busiest first (the stops most riders use). With a
+    """'Every stop': every stop with enough arrivals (stops_with_numbers()) in a sortable table,
+    each row opening the stop's report card, busiest first (the stops most riders use). With a
     limit (the Overview), just that many of the busiest, and a link to all of them."""
-    rows_df = enough.sort_values("n", ascending=False)
-    if limit:
-        rows_df = rows_df.head(limit)
-    lo, hi = range_scale(rows_df)
-    with card():
+    with card(key):
         st.subheader(
             ("Busiest stops" if limit else "Every stop") + days_suffix(),
             help=f"{period}, stops with at least 20 measured arrivals, busiest first. Click a "
             "column heading to sort, again to reverse.",
         )
-        link_table(
-            [
-                {
-                    "href": stop_link(r.stop_id, "").split("#")[0],
-                    # the routes go in the hover: a stop can have a dozen
-                    "hover": f"{r.stop_name}: {int(r.n):,} arrivals measured"
-                    + (f" · routes {r.routes}" if isinstance(r.routes, str) and r.routes else ""),
-                    "stop": f"{r.stop_name}" + (f" · #{r.stop_code}" if r.stop_code else ""),
-                    **range_fields(
-                        r.p10_delay_s, r.median_delay_s, r.p90_delay_s, lo, hi, r.mean_abs_delay_s
-                    ),
-                }
-                for r in rows_df.itertuples()
-            ],
-            [
-                {"key": "stop", "label": "Stop", "width": "minmax(10em, 2fr)", "bold": True},
-                *range_columns(lo, hi),
-            ],
-            max_height=520,
-            key=key,
-            # no sort chosen: the rows stay busiest first, as given
-            default_sort=None,
-        )
+        with loading(key, 520):
+            per = lateness(start, wt, "stop")
+            if per.empty:
+                if lateness(start, None, "overall").empty:
+                    recomputing_note()
+                else:
+                    st.info("No scored arrivals in the selected period yet.")
+                return
+            rows_df = stops_with_numbers(per).sort_values("n", ascending=False)
+            if limit:
+                rows_df = rows_df.head(limit)
+            lo, hi = range_scale(rows_df)
+            link_table(
+                [
+                    {
+                        "href": stop_link(r.stop_id),
+                        # the routes go in the hover: a stop can have a dozen
+                        "hover": f"{r.stop_name}: {int(r.n):,} arrivals measured"
+                        + (
+                            f" · routes {r.routes}"
+                            if isinstance(r.routes, str) and r.routes
+                            else ""
+                        ),
+                        "stop": f"{r.stop_name}" + (f" · #{r.stop_code}" if r.stop_code else ""),
+                        **range_fields(
+                            r.p10_delay_s,
+                            r.median_delay_s,
+                            r.p90_delay_s,
+                            lo,
+                            hi,
+                            r.mean_abs_delay_s,
+                        ),
+                    }
+                    for r in rows_df.itertuples()
+                ],
+                [
+                    {"key": "stop", "label": "Stop", "width": "minmax(10em, 2fr)", "bold": True},
+                    *range_columns(lo, hi),
+                ],
+                max_height=520,
+                key=key,
+                # no sort chosen: the rows stay busiest first, as given
+                default_sort=None,
+            )
         if limit:
             st.page_link("views/stops.py", label="See all stops →")
 
@@ -2940,13 +2945,31 @@ def scoped_lateness(
     start: date, wt: str | None, scope: Scope, direction: int | None = None
 ) -> tuple[pd.Series | None, pd.DataFrame]:
     """(overall row, rows by hour) of lateness against the timetable for a page's filters and a
-    scope: everything and single routes from the precomputed table, anything narrower (a stop,
-    a direction) from the arrivals themselves."""
-    if direction is None:
-        return selection_lateness(start, wt, scope.route_id, scope.stop_id)
+    scope. Every route together and single routes come from the precomputed table
+    (marts.mart_lateness); anything narrower (a stop, a direction) from that scope's arrivals."""
+    if scope.stop_id is None and direction is None:
+        level = ("route", "route_hour") if scope.route_id else ("overall", "hour")
+        tot, hourly = lateness(start, wt, level[0]), lateness(start, wt, level[1])
+        if scope.route_id:
+            tot = tot[tot["route_id"].astype(str) == str(scope.route_id)]
+            hourly = hourly[hourly["route_id"].astype(str) == str(scope.route_id)]
+        return (tot.iloc[0] if len(tot) else None), hourly
     clause, params = day_sql(wt)
     where, wparams = scope.where(direction)
-    df = q(_HOURLY_SQL.format(where=where + " " + clause), (start, *wparams, *params))
+    df = q(
+        f"""
+        select hour_local, count(*) as n,
+               percentile_cont(0.5) within group (order by delay_s) as median_delay_s,
+               percentile_cont(0.1) within group (order by delay_s) as p10_delay_s,
+               percentile_cont(0.9) within group (order by delay_s) as p90_delay_s,
+               avg(abs(delay_s)) as mean_abs_delay_s,
+               count(distinct service_date) as n_days
+        from marts.fct_stop_events
+        where status is not null and {since_sql(start)} {where} {clause}
+        group by grouping sets ((), (hour_local))
+        """,
+        (*wparams, *params),
+    )
     for c in ("median_delay_s", "p10_delay_s", "p90_delay_s"):
         df[c] = df[c].astype(float)
     tot = df[df["hour_local"].isna()]
@@ -2954,6 +2977,7 @@ def scoped_lateness(
     return (tot.iloc[0] if len(tot) and int(tot["n"].iloc[0]) else None), hourly
 
 
+@section
 def times_of_day_card(
     key: str,
     start: date,
@@ -2963,24 +2987,42 @@ def times_of_day_card(
     fixed_stop: tuple[str, str] | None = None,
     direction: int | None = None,
     help_extra: str = "",
+    headline: bool = False,
+    in_address: bool = False,
 ) -> None:
     """'Lateness by time of day …': the typical bus and the 8-in-10 band by the hour it
-    was scheduled, for one choice of route and stop (scope_picker), named in the title."""
-    with card():
+    was scheduled, for one choice of route and stop (scope_picker), named in the title. With
+    headline, the four headline numbers for that choice above the chart (the Overview)."""
+    with card(key):
         title = st.empty()
-        scope = scope_picker(key, fixed_route, fixed_stop, direction)
+        scope = scope_picker(key, fixed_route, fixed_stop, direction, in_address)
         title.subheader(
             lateness_title(scope),
             help=LATENESS_CHART_NOTE + f" {period[0].upper() + period[1:]}{help_extra}.",
         )
-        _, hourly = scoped_lateness(start, wt, scope, direction)
-        fig = hourly_lines_chart([{"label": scope.label(), "df": hourly, "color": BRAND}])
-        if fig is None:
-            st.caption(not_enough(start, wt))
-        else:
-            show_chart(fig)
+        with loading(key, 400 + (HEADLINE_HEIGHT if headline else 0)):
+            tot, hourly = scoped_lateness(start, wt, scope, direction)
+            if headline:
+                if tot is None and not (scope.route_id or scope.stop_id):
+                    # nothing at all: the analysis is being rebuilt after an update
+                    if lateness(start, None, "overall").empty:
+                        recomputing_note()
+                        return
+                with st.container(key=f"headline_{key}"):
+                    headline_metrics(
+                        tot,
+                        today_lateness(route_id=scope.route_id, stop_id=scope.stop_id),
+                        start,
+                        " vs timetable",
+                    )
+            fig = hourly_lines_chart([{"label": scope.label(), "df": hourly, "color": BRAND}])
+            if fig is None:
+                st.caption(not_enough(start, wt))
+            else:
+                show_chart(fig)
 
 
+@section
 def trend_card(
     key: str,
     fixed_route: tuple[str, str] | None = None,
@@ -2989,18 +3031,19 @@ def trend_card(
     help_extra: str = "",
 ) -> None:
     """'Lateness over time …': the typical bus over time for one choice of route and stop."""
-    with card():
+    with card(key):
         title = st.empty()
         scope = scope_picker(key, fixed_route, fixed_stop, direction)
         title.subheader(
             f"Lateness over time{scope.suffix()}{days_suffix()}",
             help=TREND_HELP + help_extra,
         )
-        trend_chart(
-            {"route_id": scope.route_id, "direction_id": direction, "stop_id": scope.stop_id},
-            current_days(),
-            current_start(),
-        )
+        with loading(key, 340):
+            trend_chart(
+                {"route_id": scope.route_id, "direction_id": direction, "stop_id": scope.stop_id},
+                current_days(),
+                current_start(),
+            )
 
 
 def prediction_scope_rows(
@@ -3024,17 +3067,18 @@ def prediction_scope_rows(
             f"""
             select basis, ahead_min, null::text as route_id, sum(n) as n,
                    sum(sum_abs_s)::float8 / nullif(sum(n), 0) as mean_abs_s,
-                   {ERROR_COUNT_SUMS}, {SIGNED_COUNT_SUMS}
+                   {SIGNED_COUNT_SUMS}
             from marts.mart_prediction_stop_daily
-            where service_date >= %s {where} {clause}
+            where {since_sql(start)} {where} {clause}
             group by 1, 2
             """,
-            (start, *params, *wt_params),
+            (*params, *wt_params),
         )
     except Exception:  # noqa: BLE001 — the table is being rebuilt
         return pd.DataFrame()
 
 
+@section
 def predictions_card(
     key: str,
     start: date,
@@ -3048,7 +3092,7 @@ def predictions_card(
 ) -> None:
     """'Prediction accuracy …' for one choice of route and stop: the prediction by
     how many minutes away it said, and the printed timetable on the same arrivals."""
-    with card():
+    with card(key):
         title = st.empty()
         scope = scope_picker(key, fixed_route, fixed_stop, direction)
         title.subheader(
@@ -3069,18 +3113,23 @@ def predictions_card(
             " el.scrollIntoView({block: 'start'}), 400); } }, 200); })();</script>",
             unsafe_allow_javascript=True,
         )
-        rows = prediction_scope_rows(start, wt, scope, direction)
-        fig = (
-            None
-            if rows.empty
-            else countdown_off_chart(
-                rows, {}, [ALL_ROUTES], all_label=as_name(scope.label()), colors={ALL_ROUTES: BRAND}
+        with loading(key, 440):
+            rows = prediction_scope_rows(start, wt, scope, direction)
+            fig = (
+                None
+                if rows.empty
+                else countdown_off_chart(
+                    rows,
+                    {},
+                    [ALL_ROUTES],
+                    all_label=as_name(scope.label()),
+                    colors={ALL_ROUTES: BRAND},
+                )
             )
-        )
-        if fig is None:
-            st.caption(not_enough(start, wt, "measured arrivals with a prediction"))
-        else:
-            show_chart(fig)
+            if fig is None:
+                st.caption(not_enough(start, wt, "measured arrivals with a prediction"))
+            else:
+                show_chart(fig)
         if link:
             params = {k: v for k, v in (("route", scope.route_id), ("stop", scope.stop_id)) if v}
             st.page_link("views/accuracy.py", label=PREDICTIONS_LINK, query_params=params)
@@ -3118,83 +3167,11 @@ RANGE_HELP = (
 )
 
 
-def col_range(label: str = "Usual range"):
-    return st.column_config.TextColumn(label, help=RANGE_HELP)
-
-
 # ------------------------------------------------------------- clickable tables ----
 
-# the width of the "−1 to 5 min" numbers beside each range strip
-RANGE_TEXT_PX = 86
 # every other row of a table, so a row can be followed across: a shade lighter than the
 # header's, darker than the white of the rest
 ROW_STRIPE = "#f5f7fa"
-
-_TABLE_CSS = """
-<style>
-/* One grid for the whole table: every row (the header too) is a subgrid of it, so a column's
-   heading and its values always share one width and line up exactly, however long any value. */
-.ebw-t { display: grid; grid-template-columns: var(--cols); column-gap: 14px;
-         align-content: start; border: 1px solid #e3e6ea; border-radius: 10px; overflow: auto;
-         font-size: 15px; }
-.ebw-r { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center;
-         padding: 7px 12px; border-bottom: 1px solid #eef0f2; color: #262730;
-         text-decoration: none; background: var(--z, var(--p, #fff)); }
-a.ebw-r { transition: background-color 0.12s; }
-a.ebw-r:hover { background: #eaf1f9; }
-/* pressed (on a phone, the only feedback a tap gets): a shade darker */
-a.ebw-r:active, a.ebw-r:active > :first-child { background: #d9e6f3; }
-a.ebw-r:focus-visible { outline: 3px solid rgba(31, 95, 158, 0.45); outline-offset: -3px; }
-a.ebw-r .ebw-go { transition: transform 0.12s; }
-a.ebw-r:hover .ebw-go { transform: translateX(3px); }
-.ebw-h { position: sticky; top: 0; order: -1; background: #f6f8f9; font-weight: 600;
-         align-items: stretch; font-size: 13px; color: #555; z-index: 1; padding: 0 12px; }
-/* a heading on one line, centred over its column (names, left, over theirs); the whole
-   heading, gaps beside it included, is the button that sorts by it */
-.ebw-h > div { white-space: nowrap; display: flex; align-items: flex-end;
-               justify-content: center; padding: 7px 0; }
-.ebw-h > div.ebw-left { justify-content: flex-start; }
-.ebw-h > div.ebw-hc { padding: 0; }
-.ebw-h label { cursor: pointer; user-select: none; display: flex; align-items: flex-end;
-               justify-content: inherit; width: calc(100% + 14px); margin: 0 -7px;
-               padding: 7px; box-sizing: border-box; }
-.ebw-h label:hover { color: #1f5f9e; background: #edf1f5; }
-.ebw-so::after { content: ' ↕'; color: #b5b5b5; }
-.ebw-sr { display: none; }
-.ebw-n { text-align: center; font-variant-numeric: tabular-nums; }
-.ebw-c { text-align: center; }
-.ebw-go { color: GO; font-weight: 700; text-align: right; white-space: nowrap; }
-.ebw-go-t { font-weight: 600; font-size: 13px; }
-.ebw-k { font-weight: 700; }
-.ebw-s { color: #666; font-size: 14px; }
-.ebw-g { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
-/* the strip takes the column's width less the numbers beside it, the same width in every
-   row so the strips share one scale */
-.ebw-x { position: relative; display: block; flex: 1 1 auto; min-width: 70px; height: 16px; }
-.ebw-g > .ebw-s { flex: 0 0 RANGE_TEXT_PXpx; }
-.ebw-x > span { position: absolute; display: block; }
-/* on time: a dashed dark grey line running down through every row (as in the charts) */
-.ebw-x0 { top: -10px; width: 0; margin-left: -1px; height: calc(100% + 20px);
-          border-left: 2px dashed #4b5563; }
-.ebw-x1 { top: 4px; height: 8px; border-radius: 3px; background: #9cc0e0; }
-.ebw-x2 { top: 0; width: 4px; height: 16px; border-radius: 1px; background: #123f6b; }
-/* the first column (the route or stop) stays in place while the rest scroll sideways, on a
-   phone or any window too narrow for the whole table */
-.ebw-r > :first-child { position: sticky; left: 0; z-index: 1;
-                        background: var(--z, var(--p, #fff));
-                        margin-left: -12px; padding-left: 12px; align-self: stretch;
-                        display: flex; align-items: center; }
-.ebw-h > :first-child { background: #f6f8f9; z-index: 2; }
-.ebw-h > div.ebw-hc:first-child { padding-left: 12px; }
-a.ebw-r:hover > :first-child { background: #eaf1f9; }
-.ebw-r > .ebw-n:first-child { justify-content: center; }
-/* a phone shows the same table as a computer (every column, the numbers beside the strips),
-   scrolled sideways inside its box; only the type is a little smaller */
-@media (max-width: 640px) {
-  .ebw-t { font-size: 14px; }
-}
-</style>
-""".replace("RANGE_TEXT_PX", str(RANGE_TEXT_PX)).replace("GO;", GO_COLOUR + ";")
 
 
 def range_strip(p10, med, p90, lo: float, hi: float) -> str:
@@ -3353,8 +3330,7 @@ def link_table(
         return f"<div class='ebw-r'{tip} style='{';'.join(style)}'>{body}</div>"
 
     st.html(
-        _TABLE_CSS
-        + "<style>"
+        "<style>"
         + "".join(css)
         + "</style>"
         + "".join(radios)
@@ -3448,49 +3424,6 @@ def range_columns(lo: float, hi: float) -> list[dict]:
     ]
 
 
-# ----------------------------------------------- lateness for any route / stop choice ----
-
-_HOURLY_SQL = """
-    select hour_local, count(*) as n,
-           percentile_cont(0.5) within group (order by delay_s) as median_delay_s,
-           percentile_cont(0.1) within group (order by delay_s) as p10_delay_s,
-           percentile_cont(0.9) within group (order by delay_s) as p90_delay_s,
-           avg(abs(delay_s)) as mean_abs_delay_s,
-           count(distinct service_date) as n_days
-    from marts.fct_stop_events
-    where status is not null and service_date >= %s {where}
-    group by grouping sets ((), (hour_local))
-"""
-
-
-def selection_lateness(
-    start: date, wt: str | None, route_id: str | None = None, stop_id: str | None = None
-) -> tuple[pd.Series | None, pd.DataFrame]:
-    """(overall row, rows by hour) of lateness against the timetable for the page's filters and
-    an optional route and/or stop. Everything and single routes come from the precomputed
-    table; a stop (with or without a route) is computed from that stop's arrivals."""
-    if stop_id is None:
-        level = ("route", "route_hour") if route_id else ("overall", "hour")
-        tot = lateness(start, wt, level[0])
-        hourly = lateness(start, wt, level[1])
-        if route_id:
-            tot = tot[tot["route_id"].astype(str) == str(route_id)]
-            hourly = hourly[hourly["route_id"].astype(str) == str(route_id)]
-        return (tot.iloc[0] if len(tot) else None), hourly
-    clause, params = day_sql(wt)
-    where = f"and stop_id = %s {clause}"
-    args: tuple = (start, stop_id, *params)
-    if route_id:
-        where += " and route_id = %s"
-        args = (*args, route_id)
-    df = q(_HOURLY_SQL.format(where=where), args)
-    for c in ("median_delay_s", "p10_delay_s", "p90_delay_s"):
-        df[c] = df[c].astype(float)
-    tot = df[df["hour_local"].isna()]
-    hourly = df[df["hour_local"].notna()].astype({"hour_local": int})
-    return (tot.iloc[0] if len(tot) and int(tot["n"].iloc[0]) else None), hourly
-
-
 def fmt_off(seconds) -> str:
     """Average minutes off the timetable, early or late alike: '1.4 min'."""
     return "—" if seconds is None or pd.isna(seconds) else f"{float(seconds) / 60:.1f} min"
@@ -3507,15 +3440,14 @@ def headline_metrics(
 ) -> None:
     """The four numbers at the top of the Overview and of every report card: the typical bus,
     the 8-in-10 range, minutes off on average, and today so far. `tot`: a row with n,
-    median_delay_s (or median_delay), p10_delay_s, p90_delay_s, mean_abs_delay_s; `today`:
-    today_lateness()."""
+    median_delay_s, p10_delay_s, p90_delay_s, mean_abs_delay_s (None: nothing measured);
+    `today`: today_lateness()."""
     n = int(tot["n"] or 0) if tot is not None else 0
-    med = tot.get("median_delay_s", tot.get("median_delay")) if tot is not None else None
     n_today = int(today["n"].iloc[0]) if len(today) else 0
     c1, c2, c3, c4 = st.columns(4)
     c1.metric(
         f"Typical bus{what}",
-        fmt_delay(med) if n else "—",
+        fmt_delay(tot["median_delay_s"]) if n else "—",
         help=TYPICAL_HELP + f" {n:,} arrivals measured since {fmt_date(start)}.",
     )
     c2.metric(
@@ -3536,28 +3468,54 @@ def headline_metrics(
     )
 
 
+# the height of the four headline numbers, for the placeholder that holds their place
+HEADLINE_HEIGHT = 110
+
+
+@section
+def headline_card(
+    key: str,
+    start: date,
+    wt: str | None,
+    scope: Scope,
+    direction: int | None = None,
+    what: str = "",
+) -> None:
+    """The four headline numbers of a report card (headline_metrics), each in a tile, for the
+    route (in one direction) or stop the page is about."""
+    with st.container(key=f"headline_{key}"), loading(f"{key}_headline", HEADLINE_HEIGHT):
+        tot, _ = scoped_lateness(start, wt, scope, direction)
+        today = today_lateness(route_id=scope.route_id, stop_id=scope.stop_id, direction=direction)
+        headline_metrics(tot, today, start, what)
+
+
 def service_today() -> date:
     """Today's service date in Eugene: trips after midnight count to the day before until 3 am."""
     return (pd.Timestamp.now(tz=LOCAL_TZ) - pd.Timedelta(hours=3)).date()
 
 
-def today_lateness(group_by_route: bool = False, route_id=None, stop_id=None) -> pd.DataFrame:
+def today_lateness(
+    group_by_route: bool = False, route_id=None, stop_id=None, direction: int | None = None
+) -> pd.DataFrame:
     """Lateness against the timetable so far today (as of the latest analysis build), overall or
-    per route, optionally for one route and/or stop."""
-    where, args = "", [service_today()]
+    per route, optionally for one route (in one direction) and/or stop."""
+    where, args = "", []
     if route_id:
         where += " and route_id = %s"
         args.append(route_id)
     if stop_id:
         where += " and stop_id = %s"
         args.append(stop_id)
+    if direction is not None:
+        where += " and direction_id = %s"
+        args.append(direction)
     group = "route_id," if group_by_route else ""
     df = q(
         f"""
         select {group} count(*) as n,
                percentile_cont(0.5) within group (order by delay_s) as median_delay_s
         from marts.fct_stop_events
-        where status is not null and service_date = %s {where}
+        where status is not null and service_date = {SERVICE_TODAY_SQL} {where}
         {"group by route_id" if group_by_route else ""}
         """,
         tuple(args),
@@ -3663,31 +3621,28 @@ def busy_stops(n: int = 9) -> pd.DataFrame:
     )
 
 
-def card():
-    """A bordered section that the site's CSS draws as a white card (streamlit_app.py styles
-    the st-key-card_ class). The key comes from the calling line, so it is unique and stable."""
-    caller = inspect.stack()[1]
-    name = re.sub(r"[^A-Za-z0-9]", "", Path(caller.filename).stem)
-    return st.container(border=True, key=f"card_{name}_{caller.lineno}")
-
-
-def data_note(start: date | None = None) -> None:
-    """Footer: what the site is, how much data is behind it, how fresh the analysis is."""
+def data_note() -> None:
+    """The foot of every page: what the site is, how much data is behind it, how fresh the
+    analysis is, and where to go next. Its links to the site's own pages are followed in place
+    (static/site.js)."""
     first = collection_start()
-    line = (
+    about = (
         "Eugene Bus Watch measures when Lane Transit District's buses actually reach each stop, "
         "from LTD's public schedule and live bus positions. Independent; not affiliated with LTD."
     )
     if first:
-        line += f" Collecting since {fmt_date(first)}."
+        about += f" Collecting since {fmt_date(first)}."
     if first and marts_ready():
-        line += " " + build_status()
-    st.caption(
-        line + " [How it's measured](/methods) · "
+        about += " " + build_status()
+    st.divider()
+    st.html(
+        f"<div class='ebw-foot'><p>{html_escape(about)}</p><nav>"
+        "<a href='/methods' target='_self'>How it's measured</a>"
         # plain pages with the headline numbers (static_site.py): quick to load and to share
-        "[Every route and stop on one page](/reports/) · "
-        "[Source code on GitHub](https://github.com/blemberger/eugene-bus-reliability) · "
-        f"Contact: [{CONTACT_EMAIL}](mailto:{CONTACT_EMAIL})"
+        "<a href='/reports/'>Every route and stop on one page</a>"
+        "<a href='https://github.com/blemberger/eugene-bus-reliability' target='_blank' "
+        "rel='noopener'>Source code on GitHub</a>"
+        f"<a href='mailto:{CONTACT_EMAIL}'>{CONTACT_EMAIL}</a></nav></div>"
     )
 
 
@@ -4114,15 +4069,21 @@ def route_timetable(route_id: str, direction: int, day: str) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=list(cols.values()))
 
 
+@section
 def timetable_card(title: str, key: str, build, note: str = "") -> None:
     """A folded section with the plain timetable (build(day) -> DataFrame), the days to show
-    chosen inside it; `note` says how to read it. Above the table, the days it is for: written
-    only once the table for them is ready, so while a new choice of days loads, the old
-    heading stays with the old table (streamlit_app.py styles the st-key-ttcard_ container)."""
-    with card(), st.container(key=f"ttcard_{key}"), st.expander(title):
+    chosen inside it; `note` says how to read it. The timetable is fetched and drawn only when
+    the section is opened (a page view that never opens it doesn't pay for it). Above the
+    table, the days it is for (static/site.css styles the st-key-ttcard_ container)."""
+    with card(f"tt_{key}"), st.container(key=f"ttcard_{key}"):
+        fold = st.expander(title, key=f"ttopen_{key}", on_change="rerun")
+        if not fold.open:
+            return
+    with fold:
         day = timetable_day_picker(key)
-        when, _ = timetable_services()[day]
-        tt = build(day)
+        with loading(f"tt_{key}", 300):
+            when, _ = timetable_services()[day]
+            tt = build(day)
         st.markdown(
             f"<div class='ebw-ttday'>{TIMETABLE_DAYS[day]}"
             + (f"<span>the schedule for {when:%a}, {fmt_date(when)}</span>" if when else "")
@@ -4388,7 +4349,7 @@ def coming_now_chart(hist: pd.DataFrame) -> None:
     )
 
 
-@st.fragment(run_every=f"{POLL_SECONDS}s")
+@live(every=POLL_SECONDS)
 def _coming_now_live(stop_id: str) -> None:
     """The chart and table for one stop, redrawn with each update of LTD's feed. A failure is
     said in the card, not left as an empty space."""
@@ -4433,7 +4394,7 @@ def coming_now_card(stop_id: str | None, stop_name: str | None, picker=None) -> 
         _coming_now_live(stop_id)
 
 
-@st.fragment(run_every=f"{POLL_SECONDS}s")
+@live(every=POLL_SECONDS)
 def _route_now_live(route_id: str, direction: int | None) -> None:
     try:
         hist = q_live(

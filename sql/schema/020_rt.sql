@@ -105,3 +105,5 @@ CREATE TABLE rt.alert (
     payload       jsonb   NOT NULL,
     PRIMARY KEY (fetch_id, alert_id)
 );
+-- the first fetch that carried an alert ("first seen", on the Live map), without a scan
+CREATE INDEX alert_alert_id_idx ON rt.alert (alert_id, fetch_id);

@@ -245,6 +245,7 @@ def page(
 <title>{escape(title)}</title>
 <meta name="description" content="{escape(description)}">
 <link rel="canonical" href="{escape(canonical)}">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <meta property="og:title" content="{escape(title)}">
 <meta property="og:description" content="{escape(description)}">
 <meta property="og:type" content="website"><meta property="og:site_name" content="Eugene Bus Watch">

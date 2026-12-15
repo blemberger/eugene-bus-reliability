@@ -19,13 +19,16 @@ from common import (
     col_minutes,
     collection_start,
     current_fv,
+    data_note,
     fmt_date,
     fmt_pct,
     lateness,
+    loading,
     local_today,
     marts_ready,
     q,
     require_db,
+    section,
     show_chart,
 )
 
@@ -33,54 +36,82 @@ from eugene_bus_reliability.faq import ANSWERED_ON_METHODS_PAGE, questions, stat
 
 require_db()
 st.title("Data & methods")
-st.caption("How the numbers on this site are made, and how complete they are.")
+st.html("<p class='ebw-lede'>How the numbers on this site are made, and how complete they are.</p>")
 
 # ---- definitions -------------------------------------------------------------------------
-with card():
+with card("methods_how"):
     st.subheader("How it's measured")
     start = collection_start()
     st.markdown(f"""
-**Sources.** Lane Transit District's public data: its schedule, and its live feeds of bus positions, arrival
-predictions and service alerts, read every 30 seconds since {fmt_date(start) if start else "—"}. This project is
-independent and not affiliated with LTD.
+**Sources.** Lane Transit District's public data: its schedule (GTFS) and its live feeds (GTFS-Realtime) of bus
+positions and arrival predictions, read every 30 seconds, and of service alerts, read every 5 minutes. Collected
+since {fmt_date(start) if start else "—"}. This project is independent and not affiliated with LTD.
 
-**Timepoints.** On each route, a few main stops have an exact time in LTD's timetable; LTD calls them timepoints. A bus
-that gets to one early is meant to wait there until its time. The times at the stops in between are LTD's estimates.
+**Timepoints.** On each route, a few main stops have an exact time in LTD's timetable; LTD calls them timepoints. A
+bus that reaches one early is meant to wait there until its time. LTD's schedule gives no time for the stops in
+between, so their times are spaced between the timepoints on either side (by distance along the route where LTD's
+data gives it, otherwise evenly), as trip planners do with the same data.
 
-**Lateness.** For every bus at every stop: the time it actually got there minus the time the timetable gives for that
-stop. Positive is late, negative is early.
+**Lateness.** For every bus at every stop: the time it passed the stop minus the timetable's time for that stop.
+Positive is late, negative is early.
 
-**How arrival times are measured.** LTD's live data gives each bus's GPS position every 30 seconds, not when it reaches
-a stop. So each position is placed along the bus's route, and when the bus passes a stop between two reports, the time
-it passed is worked out from those two reports, to within about 15 seconds. At timepoints and at a trip's first stop,
-where a bus may wait, LTD's own record of when the bus left is used as well: the later of the two times counts, since
-either can catch the bus before it actually leaves. Our times are checked against LTD's records further down this page.
+**How arrival times are measured.** LTD's live data gives each bus's GPS position about every 30 seconds. Each
+position is placed along the bus's route, and when two successive reports fall on either side of a stop, the time
+the bus passed it is worked out from those two, taking its speed as steady between them: to within about 15
+seconds. A position more than 100 metres off the route (a detour, a bad GPS
+fix) is ignored. At timepoints and at a trip's first stop, where a bus may wait, LTD's own record of when the bus
+left is used as well: the later of the two times counts, since either can catch the bus before it actually
+leaves. Our times are checked against LTD's records further down this page.
 
-**Left out.** A measured arrival is left out when it is more than 30 minutes early or 90 minutes late (in practice a bus
-reporting the wrong trip), when the bus's reports around the stop were too far apart to time it within 2 minutes, or
-at the few stops where, trip after trip, our time is out of line with the stops either side (usually a stop mapped
-away from where buses really stop). How many, day by day: "Day by day, in numbers", in the next section.
+**Left out.** A measured arrival is left out when the bus's reports around the stop were more than 4 minutes apart
+(it can't then be timed to within 2 minutes); when the bus had already passed the stop as it began reporting the
+trip; when it is more than 30 minutes early or 90 minutes late (in practice a bus reporting the wrong trip); or at
+the few stops where, trip after trip, our time is more than 2 minutes out of line with the stops either side
+(usually a stop mapped away from where buses really stop). How many, day by day: "Day by day, in numbers", in the
+next section.
 
 **Typical bus.** The median: half the buses were later than this, half earlier.
 
-**8 in 10 buses.** The range from the 10th to the 90th percentile: one bus in ten came earlier than the low end, and
-one in ten later than the high end.
+**8 in 10 buses.** The range from the 10th to the 90th percentile: one bus in ten came earlier than the low end,
+and one in ten later than the high end.
 
-**Minutes off.** How far the buses were from the timetable, early or late alike, on average: a route whose buses are
-2 minutes early half the time and 2 minutes late the rest is 2 minutes off, though its typical bus is on time.
+**Minutes off.** How far the buses were from the timetable, early or late alike, on average: a route whose buses
+are 2 minutes early half the time and 2 minutes late the rest is 2 minutes off, though its typical bus is on time.
 
-**Today so far.** The typical bus over today's service, as of the latest update (every 15 minutes).
+**On time.** Where the site calls a bus on time (the colours on the live map): no more than 1 minute early and no
+more than 5 minutes late, a window common among U.S. transit agencies.
 
-**Prediction accuracy.** Every arrival prediction LTD publishes (what apps like Transit show) is saved. For each bus,
-we take the prediction LTD was showing when it said the bus was 5 minutes away (5:00 to 5:59), and compare it with
-when the bus actually came; the same at 1 to 15 minutes away. The printed timetable is scored on the same buses, for
-comparison.
+**Today so far.** The typical bus over today's service, as of the latest update. A trip that runs past midnight
+counts with the day it started; the day changes at 3 am.
+
+**Prediction accuracy.** Every arrival prediction LTD publishes (what apps like Transit show) is saved, with each
+change to it. For each bus arrival, we take the prediction on show when it said the bus was 5 minutes away (5:00
+to 5:59) and compare it with when the bus came; the same for each minute from 1 to 15. Only arrivals that had a
+prediction 15 minutes ahead are compared, and the printed timetable is scored on those same arrivals, so both are
+measured on the same buses.
+
+**Likely in.** On a stop's page, LTD's prediction corrected by how far off its predictions have usually been for
+that route, time of day, kind of stop (timepoint or not) and number of minutes ahead. It is shown where at least
+50 past predictions back it.
+
+**How often it updates.** Live positions and predictions about every 30 seconds, as LTD publishes them. Today's
+numbers and each stop's and route's own charts every 15 minutes. Figures over weeks for every route and stop
+together (the tables, and the all-routes charts) at most once an hour.
 """)
 
 # ---- coverage & quality ----------------------------------------------------------------------
 COVERAGE_LEFT = 78  # room left of the two coverage charts for their axis labels and titles
-with card():
-    st.subheader("How much of the service we measured")
+
+
+@section
+def coverage_card() -> None:
+    with card("methods_coverage"):
+        st.subheader("How much of the service we measured")
+        with loading("methods_coverage", 760):
+            _coverage()
+
+
+def _coverage() -> None:
     if not marts_ready():
         st.info("Coverage tables appear once the analysis has run; it refreshes every 15 minutes.")
     else:
@@ -174,8 +205,12 @@ with card():
                 "have nothing to measure, so they aren't counted anywhere else on the site. A "
                 "gap in our own collection would show here too: see Feed gaps in the table."
             )
-            # every day's counts, for anyone checking: folded away by default
-            day_by_day = st.expander("Day by day, in numbers")
+            # every day's counts, for anyone checking: folded away, and made only when opened
+            day_by_day = st.expander(
+                "Day by day, in numbers", key="methods_days", on_change="rerun"
+            )
+            if not day_by_day.open:
+                return
             day_by_day.dataframe(
                 arrow_safe(
                     pd.DataFrame(
@@ -235,7 +270,7 @@ with card():
                         "Implausible",
                         help="Arrivals left out because they were more than 30 min early or 90 "
                         "min late against the timetable: in practice a bus reporting the wrong "
-                        "trip, not real service.",
+                        "trip.",
                     ),
                     "Doubtful stop": col_count(
                         "Doubtful stop",
@@ -259,14 +294,22 @@ with card():
             )
             day_by_day.caption("Hover a column heading for what it counts.")
 
+
 # ---- cross-check ------------------------------------------------------------------------------
-with card():
-    st.subheader("Our arrival times checked against LTD's")
-    st.caption(
-        "At timepoints, LTD's feed records when each bus left, so there the same bus has two "
-        "times: ours, worked out from its GPS reports, and LTD's. How closely they agree shows "
-        "how well our method times the buses. Last 30 days."
-    )
+@section
+def agreement_card() -> None:
+    with card("methods_agree"):
+        st.subheader("Our arrival times checked against LTD's")
+        st.caption(
+            "At timepoints, LTD's feed records when each bus left, so there the same bus has two "
+            "times: ours, worked out from its GPS reports, and LTD's. How closely they agree shows "
+            "how well our method times the buses. Last 30 days."
+        )
+        with loading("methods_agree", 420):
+            _agreement()
+
+
+def _agreement() -> None:
     if not marts_ready():
         st.caption("Appears once the analysis has run.")
     else:
@@ -348,16 +391,24 @@ def _faq_numbers() -> dict:
     )
 
 
-with card():
-    st.subheader("Questions and answers")
-    for question, answer in questions(_faq_numbers()):
-        if question in ANSWERED_ON_METHODS_PAGE:  # in "How it's measured" at the top
-            continue
-        with st.expander(question):
-            st.markdown(answer)
+@section
+def faq_card() -> None:
+    with card("methods_faq"):
+        st.subheader("Questions and answers")
+        with loading("methods_faq", 520):
+            for question, answer in questions(_faq_numbers()):
+                if question in ANSWERED_ON_METHODS_PAGE:  # in "How it's measured" at the top
+                    continue
+                with st.expander(question):
+                    st.markdown(answer)
+
+
+coverage_card()
+agreement_card()
+faq_card()
 
 # ---- behind the scenes: last, for the few who want the raw workings ----------------------
-with card():
+with card("methods_behind"):
     st.subheader(
         "Behind the scenes",
         help="The Arrivals board shows the live feed processed bus by bus; Status shows whether "
@@ -366,3 +417,4 @@ with card():
     b1, b2 = st.columns(2)
     b1.page_link("views/arrivals.py", label="Arrivals board →")
     b2.page_link("views/status.py", label="Status →")
+data_note()

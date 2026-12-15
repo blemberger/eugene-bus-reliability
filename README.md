@@ -29,8 +29,8 @@ eugene_bus_reliability/  Python: realtime poller, schedule loader, scheduler loo
 sql/schema/              Postgres + PostGIS tables: versioned schedule (gtfs.*), realtime layer (rt.*), roles
 sql/migrations/          changes for databases that already exist (`make migrate`)
 dbt/                     the analysis: staging → intermediate (observed arrivals) → marts, with tests
-app/                     the Streamlit site: one script per page in app/views/
-tests/                   unit tests on parsing; integration tests on the change-only storage
+app/                     the Streamlit site: one script per page in app/views/, its CSS and browser script in app/static/
+tests/                   unit tests on parsing and the query cache; integration tests on the change-only storage
 docker-compose.yml       database, poller, scheduler, site and Caddy
 Caddyfile                HTTPS reverse proxy for the site
 docs/                    design notes and the deployment guide
@@ -49,6 +49,8 @@ docs/                    design notes and the deployment guide
 **The schedule is versioned.** LTD republishes GTFS a few times a year. Every static table carries `feed_version_id`; realtime rows carry a service date; `int_feed_version_by_date` resolves which schedule applies to each day.
 
 **Postgres only, and a plain scheduler.** ~70 buses reporting every 30 seconds does not need Kafka, Spark or a lakehouse. A small Python loop runs `dbt build` every 15 minutes and the daily jobs; cron would also do.
+
+**Pages draw at once and fill in.** Each card on a page loads on its own: the page's frame appears immediately and the cards fetch their numbers side by side. Query results are kept from one analysis build to the next; after a build the earlier result is shown while the new one is computed in the background, so a visitor waits on the database only for a question nobody has asked lately.
 
 More in [docs/design.md](docs/design.md).
 

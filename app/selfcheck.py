@@ -107,7 +107,7 @@ def report(at, label: str, seconds: float) -> None:
     for h in at.get("html"):  # the live countdown (common.live_status_line), as text
         body = getattr(h.proto, "body", "") or ""
         text = " ".join(re.sub(r"<[^>]+>", " ", body).replace("&#9679;", "●").split())
-        if "LTD data from" in text or "Live ·" in text or "No new data" in text:
+        if body.lstrip().startswith("<div class='ebw-live'"):
             print(f"   COUNTDOWN: {text}")
     for i, df in enumerate(at.dataframe):
         v = df.value
@@ -173,6 +173,7 @@ def run_page(page: str, label: str, state: dict | None = None, params: dict | No
         import streamlit as st
 
         st.cache_data.clear()
+        common.clear_query_cache()
         common.QUERY_LOG.clear()
         t0 = time.monotonic()
         at.run()

@@ -1,6 +1,7 @@
 """Live map: every bus with heading and next stops; next arrivals at any stop; alerts.
 
-The map is pydeck on Streamlit's built-in basemap; it refreshes itself every 15 s.
+The map is pydeck on Streamlit's built-in basemap; it redraws itself as LTD's data arrives
+(common.live).
 """
 
 from __future__ import annotations
@@ -13,7 +14,6 @@ import pandas as pd
 import pydeck as pdk
 import streamlit as st
 from common import (
-    LIVE_CHECK_SECONDS,
     LOCAL_TZ,
     STATUS_COLOR,
     STOP_ROWS_PER_ROUTE,
@@ -24,6 +24,7 @@ from common import (
     col_minutes,
     col_time,
     current_fv,
+    data_note,
     data_now,
     empty_message,
     fmt_ago,
@@ -32,14 +33,17 @@ from common import (
     hex_to_rgb,
     is_mobile,
     late_minutes,
+    live,
     live_buses,
     live_marker,
     live_status_line,
+    loading,
     local_times,
     next_stops,
     q,
     require_db,
     route_picker,
+    section,
     show_coming,
     status_from_delay,
     stop_buses,
@@ -123,11 +127,16 @@ def dashed(path: list, zoom: float, on_px: float = 9, off_px: float = 6) -> list
     return [d for d in out if len(d) >= 2]
 
 
-@st.fragment(run_every=f"{LIVE_CHECK_SECONDS}s")
+@live
 def live_map() -> None:
     live_status_line()
     map_h = 420 if is_mobile() else 560
-    live = live_buses()
+    with loading("live_map", map_h + 120):
+        buses = live_buses()
+    _draw_live_map(buses, map_h)
+
+
+def _draw_live_map(live: pd.DataFrame, map_h: int) -> None:
     if live.empty:
         st.info(
             empty_message(
@@ -409,6 +418,7 @@ def live_map() -> None:
         ),
         pdk.Layer(
             "ScatterplotLayer",
+            id="next_stops",
             data=stops_pts,
             get_position="[slon, slat]",
             # solid red with a white edge, so the stops stand out over the route and the map
@@ -423,6 +433,7 @@ def live_map() -> None:
         ),
         pdk.Layer(
             "IconLayer",
+            id="arrows",
             data=arrows,
             get_icon="icon",
             get_position="[lon, lat]",
@@ -447,7 +458,10 @@ def live_map() -> None:
         ),
     ]
     # halo on the selected bus; always in the list, so the map keeps the same layers from one
-    # update to the next and redraws in place instead of starting over
+    # update to the next and redraws in place instead of starting over. Every layer has a fixed
+    # id for the same reason: pydeck gives a layer without one a new random id each time, which
+    # made each check for new data send the whole map again (and the browser rebuild those
+    # layers) even when nothing had changed.
     layers.insert(
         len(layers) - 2,
         pdk.Layer(
@@ -499,7 +513,11 @@ def live_map() -> None:
     st.pydeck_chart(
         deck, height=map_h, on_select="rerun", selection_mode="single-object", key="live_map"
     )
-    with st.expander("Table"):
+    # the same buses as a table, made only when it is opened
+    fold = st.expander("Table", key="live_table", on_change="rerun")
+    if not fold.open:
+        return
+    with fold:
         table(
             pd.DataFrame(
                 {
@@ -528,11 +546,11 @@ def live_map() -> None:
         )
 
 
-with card():
+with card("live_map"):
     live_map()
 
 
-@st.fragment(run_every=f"{LIVE_CHECK_SECONDS}s")
+@live
 def stop_arrivals(stop_id: str) -> None:
     live_status_line()
     coming, _ = stop_buses(stop_id)
@@ -602,67 +620,77 @@ def alert_times(payload: dict, first_seen: pd.Timestamp | None) -> str:
     return ""
 
 
-with card():
-    st.subheader(
-        "Service alerts",
-        help="Every alert LTD has up now, newest first: LTD decides when each comes down. Times "
-        "are when LTD says each alert applies or, where it doesn't say, the first time this site "
-        "saw the alert. An alert whose own dates have all passed is left out.",
-    )
-    alerts = q(
-        """
-        with cur as (
-            select alert_id, payload from rt.alert
-            where fetch_id = (select max(fetch_id) from rt.fetch where feed = 'alerts')
+@section
+def alerts_card() -> None:
+    with card("alerts"):
+        st.subheader(
+            "Service alerts",
+            help="Every alert LTD has up now, newest first: LTD decides when each comes down. "
+            "Times are when LTD says each alert applies or, where it doesn't say, the first time "
+            "this site saw the alert. An alert whose own dates have all passed is left out.",
         )
-        select cur.alert_id, cur.payload,
-               (select min(f.fetched_at) from rt.alert a join rt.fetch f using (fetch_id)
-                where a.alert_id = cur.alert_id) as first_seen
-        from cur
-        """
-    )
-    now = pd.Timestamp.now(tz="UTC")
-
-    def since(payload: dict, first_seen) -> tuple[pd.Timestamp | None, bool]:
-        """(when the alert began: its earliest period start, else when we first saw it; whether
-        it is over: every period LTD gives it has ended)."""
-        periods = payload.get("active_period", []) or []
-        starts = [int(p["start"]) for p in periods if p.get("start")]
-        ends = [p.get("end") for p in periods]
-        over = bool(periods) and all(e and int(e) < now.timestamp() for e in ends)
-        began = (
-            pd.Timestamp(min(starts), unit="s", tz="UTC")
-            if starts
-            else (pd.Timestamp(first_seen) if first_seen is not None else None)
-        )
-        return began, over
-
-    shown = []
-    for payload, first_seen in zip(alerts["payload"], alerts["first_seen"], strict=False):
-        began, over = since(payload, first_seen)
-        if over:
-            continue  # LTD still lists it, but every period it gave has ended
-        shown.append((-(began.timestamp() if began is not None else 0), payload, first_seen))
-
-    def texts(payload: dict) -> tuple[str, str]:
-        def first(field: str) -> str:
-            return next(
-                (
-                    t.get("text")
-                    for t in payload.get(field, {}).get("translation", [])
-                    if t.get("text")
-                ),
-                "",
+        with loading("alerts", 120):
+            # the alerts in LTD's newest message, each with when this site first saw it (the
+            # first message that carried it: alert_alert_id_idx finds it without a scan)
+            alerts = q(
+                """
+                with cur as (
+                    select alert_id, payload from rt.alert
+                    where fetch_id = (select max(fetch_id) from rt.fetch where feed = 'alerts')
+                )
+                select cur.alert_id, cur.payload,
+                       (select f.fetched_at from rt.fetch f
+                        where f.fetch_id = (select min(a.fetch_id) from rt.alert a
+                                            where a.alert_id = cur.alert_id)) as first_seen
+                from cur
+                """
             )
+        now = pd.Timestamp.now(tz="UTC")
 
-        return first("header_text") or "Alert", first("description_text")
+        def since(payload: dict, first_seen) -> tuple[pd.Timestamp | None, bool]:
+            """(when the alert began: its earliest period start, else when we first saw it;
+            whether it is over: every period LTD gives it has ended)."""
+            periods = payload.get("active_period", []) or []
+            starts = [int(p["start"]) for p in periods if p.get("start")]
+            ends = [p.get("end") for p in periods]
+            over = bool(periods) and all(e and int(e) < now.timestamp() for e in ends)
+            began = (
+                pd.Timestamp(min(starts), unit="s", tz="UTC")
+                if starts
+                else (pd.Timestamp(first_seen) if first_seen is not None else None)
+            )
+            return began, over
 
-    # every alert LTD still has up, newest first: LTD decides when an alert comes down, and one
-    # posted months ago can still apply (a repaving project running August to October)
-    if not shown:
-        st.caption("No current alerts.")
-    for _, payload, first_seen in sorted(shown, key=lambda t: t[0]):
-        header, desc = texts(payload)
-        when = alert_times(payload, first_seen)
-        with st.expander(f"{header}  ·  {when}" if when else header):
-            st.write(desc or "No details given.")
+        shown = []
+        for payload, first_seen in zip(alerts["payload"], alerts["first_seen"], strict=False):
+            began, over = since(payload, first_seen)
+            if over:
+                continue  # LTD still lists it, but every period it gave has ended
+            shown.append((-(began.timestamp() if began is not None else 0), payload, first_seen))
+
+        def texts(payload: dict) -> tuple[str, str]:
+            def first(field: str) -> str:
+                return next(
+                    (
+                        t.get("text")
+                        for t in payload.get(field, {}).get("translation", [])
+                        if t.get("text")
+                    ),
+                    "",
+                )
+
+            return first("header_text") or "Alert", first("description_text")
+
+        # every alert LTD still has up, newest first: LTD decides when an alert comes down, and
+        # one posted months ago can still apply (a repaving project running August to October)
+        if not shown:
+            st.caption("No current alerts.")
+        for _, payload, first_seen in sorted(shown, key=lambda t: t[0]):
+            header, desc = texts(payload)
+            when = alert_times(payload, first_seen)
+            with st.expander(f"{header}  ·  {when}" if when else header):
+                st.write(desc or "No details given.")
+
+
+alerts_card()
+data_note()

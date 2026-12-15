@@ -55,9 +55,21 @@ models:
     staging:
       +materialized: view
       +schema: staging
+    # Every table is analyzed as soon as it is built. A table dbt has just created has no
+    # statistics until autovacuum gets to it, so the models built right after it were planned
+    # blind (on a full refresh Postgres could join each trip's positions to its route shape by
+    # re-reading a spilled temporary file once per trip). The site's queries on the latest days
+    # need current statistics too.
+    # When a model built a day at a time gains or loses a column, an ordinary build changes
+    # the table to match (the default is to fail on a removed column and ignore an added one).
+    # The scheduler's full refresh after a code change then fills every day in.
     intermediate:
       +materialized: table
       +schema: intermediate
+      +post-hook: "analyze {{ this }}"
+      +on_schema_change: sync_all_columns
     marts:
       +materialized: table
       +schema: marts
+      +post-hook: "analyze {{ this }}"
+      +on_schema_change: sync_all_columns

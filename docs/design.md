@@ -64,9 +64,9 @@ Plan, in order of when it bites:
    build is a full refresh over `lookback_days` (dbt var, 120); `make server-full-refresh`
    forces one. Each build logs its steps' times in `analytics.build_step_log`, shown in the
    dump. Summaries over all history (medians, percentiles: `mart_lateness`,
-   `mart_told_vs_actual`, the prediction-accuracy marts) are recomputed at most hourly
-   (`dbt/macros/hourly.sql`). The site reads those precomputed tables and caches anything from
-   the analysis until the next build.
+   `mart_prediction_error_ranges`, `mart_stop_route_hourly`) are recomputed at most hourly
+   (`dbt/macros/hourly.sql`). The site reads those precomputed tables and keeps each query's
+   result from build to build (see "How the site stays fast").
 3. **Retention on `rt.vehicle_position` and `rt.prediction_history`** (delete rows older
    than N days after they have been scored and are in the archive) is the lever that keeps
    the database small. Not enabled yet; it becomes necessary at a few months of data on a
@@ -74,6 +74,32 @@ Plan, in order of when it bites:
 4. **The scored dataset (`fct_stop_events`) is the product** and is kept indefinitely;
    at ~37k rows/day it is a few GB a year, and it is what a future public data release would
    export.
+
+## How the site stays fast
+
+- **Each card is its own unit** (`common.section`, Streamlit's parallel fragments). A page's
+  script draws the title, the filters and every card's frame; the cards then run their
+  queries side by side and fill in as each finishes. A choice made inside a card redraws that
+  card only. The site runs at most three queries at a time over all visitors (`DB_CONCURRENCY`),
+  so a burst can't slow every query toward the statement timeout.
+- **Query results outlive the build they came from** (`eugene_bus_reliability/stale_cache.py`).
+  Everything read from the analysis changes only when a build lands, so each result is kept
+  with the build it was computed from. After a new build the earlier result is still served,
+  for up to 40 minutes, while a background thread recomputes the results in use, most
+  recently used first (up to 400 per build, plus anything a visitor is looking at). The list
+  of queries is saved to disk, so a restarted site recomputes them before anyone asks.
+  A period such as "last 30 days" is written relative to today in the SQL itself
+  (`common.since_sql`), so the same query answers the same question the next day.
+- **Live pages ask only when LTD has something new.** A live section checks every 5 seconds
+  for a newer message and redraws when there is one (every 30 s); the countdown between
+  updates runs in the browser (`app/static/site.js`).
+- **Links between pages don't reload the site.** A link in a table or a card is followed the
+  way Streamlit follows the browser's Back button (`site.js`), about a second faster than
+  loading the app again.
+- **The first visit.** Streamlit's front end is about 2.4 MB compressed, cached by the
+  browser for a year. `app/seo_index.py` puts a loading shell in the HTML (the header and
+  empty cards, visible at once) and starts the download of the chart, map and table code
+  early. Pages travel over a websocket, compressed (`.streamlit/config.toml`).
 
 ## Operational risks and their mitigations
 
@@ -84,7 +110,8 @@ Plan, in order of when it bites:
   watch (the Status page shows database size). Retention above is the fix.
 - Duplicate collectors (laptop and server both polling) → harmless for correctness
   (idempotent on header timestamp) but wasteful and confusing; stop one.
-- Dashboard SQL box → the app connects as a read-only role with a 15 s statement
-  timeout, so it cannot write and cannot hog the database.
+- A slow or runaway query from the site → the site connects as a read-only role with a 20 s
+  statement timeout (`sql/schema/030_roles.sql`), so it cannot write and cannot hog the
+  database.
 - Secrets → `.env` only, never in the image (`.dockerignore`) or the repo (`.gitignore`);
   Postgres bound to localhost; on the server, SSH keys only and only ports 22, 80 and 443 open.

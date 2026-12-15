@@ -497,7 +497,7 @@ else:
         union all
         select 'marts.fct_prediction_errors', count(*), min(service_date)::text, max(service_date)::text from marts.fct_prediction_errors
         union all
-        select 'marts.mart_route_daily', count(*), min(service_date)::text, max(service_date)::text from marts.mart_route_daily
+        select 'marts.mart_trend_daily', count(*), min(service_date)::text, max(service_date)::text from marts.mart_trend_daily
     """)
     table(
         layer.rename(

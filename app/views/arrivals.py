@@ -9,7 +9,6 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from common import (
-    LIVE_CHECK_SECONDS,
     LOCAL_TZ,
     add_honest_columns,
     clean_headsigns,
@@ -29,6 +28,7 @@ from common import (
     fmt_time,
     is_mobile,
     late_minutes,
+    live,
     live_marker,
     live_status_line,
     local_times,
@@ -352,7 +352,7 @@ def route_chart(upcoming: pd.DataFrame, left: pd.DataFrame, now: pd.Timestamp) -
     )
 
 
-@st.fragment(run_every=f"{LIVE_CHECK_SECONDS}s")
+@live
 def board() -> None:
     sj, sched = schedule_join("p")
     has_marts = marts_ready()

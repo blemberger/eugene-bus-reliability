@@ -1,5 +1,10 @@
 [server]
 headless = true
+# Pages reach the browser over a websocket, which the web server in front (Caddy) passes
+# through as it is, so its own compression never applies to them. Compressed here, a page is
+# 5 to 10 times smaller on the wire (the Stops page: 880 KB down to about 90 KB) for a few
+# milliseconds of work.
+enableWebsocketCompression = true
 
 [browser]
 gatherUsageStats = false

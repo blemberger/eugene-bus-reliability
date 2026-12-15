@@ -85,14 +85,6 @@ models:
               config:
                 where: "service_date >= current_date - 3"
 
-  - name: mart_route_daily
-    tests:
-      - dbt_utils.unique_combination_of_columns:
-          arguments:
-            combination_of_columns: [route_id, direction_id, service_date, hour_local]
-          config:
-            where: "service_date >= current_date - 3"
-
   - name: mart_stop_route_hourly
     tests:
       - dbt_utils.unique_combination_of_columns:

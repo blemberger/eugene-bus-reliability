@@ -35,8 +35,6 @@ select
     count(*) filter (where abs(error_s) <= 120) as n_within_2min,
     count(*) filter (where abs(error_s) <= 180) as n_within_3min,
     count(*) filter (where abs(error_s) <= 300) as n_within_5min,
-    -- running counts for the "8 in 10 buses" range of minutes off (macros/error_counts.sql)
-    {{ abs_error_counts('error_s') }},
     -- signed running counts: the typical bus and where 8 in 10 buses came against what they
     -- were told, earlier or later (macros/error_counts.sql)
     {{ signed_error_counts('error_s') }}

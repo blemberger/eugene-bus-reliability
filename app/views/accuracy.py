@@ -4,6 +4,8 @@ page's address: /accuracy?route=...&stop=...)."""
 
 from __future__ import annotations
 
+from datetime import date
+
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -13,18 +15,22 @@ from common import (
     BRAND,
     MIN_RANGE,
     PREDICTION_OFF_NOTE,
+    Scope,
     as_name,
     card,
     coming_now_card,
     countdown_off_chart,
     current_fv,
+    data_note,
     day_label,
     day_sql,
     days_suffix,
+    filter_buttons,
     filters_again,
     fmt_date,
     hour_label,
     link_table,
+    loading,
     not_enough,
     page_filters,
     prediction_scope_rows,
@@ -35,12 +41,14 @@ from common import (
     require_db,
     require_marts,
     scope_picker,
+    section,
     service_hour_key,
     show_chart,
+    since_sql,
     stop_choices,
 )
 
-from eugene_bus_reliability.signed import SIGNED_THRESHOLDS, signed_col, signed_percentile
+from eugene_bus_reliability.signed import SIGNED_COUNT_SUMS, signed_percentile
 
 require_db()
 title_slot = st.empty()  # names the route and/or stop chosen just below it
@@ -58,7 +66,6 @@ if scope.route_id or scope.stop_id:
     st.set_page_config(
         page_title=f"How accurate are LTD's predictions{scope.suffix(long=True)}? · Eugene Bus Watch"
     )
-if scope.route_id or scope.stop_id:
     if scope.route_id:
         st.page_link(
             "views/route.py",
@@ -78,33 +85,43 @@ short = dict(
     zip(routes["route_id"].astype(str), routes["route_short_name"].astype(str), strict=False)
 )
 
-# the first chart, then right under it the period and days buttons everything on the page
-# follows (drawn in that order, though the buttons are read first); the chart by time of day and
-# the routes table; the buttons again; the stops table
-chart_slot, filters_slot = st.container(), st.container()
-with filters_slot:
-    start, wt = page_filters()
+# The period and days everything on the page follows; their buttons are drawn under the first
+# chart, and again between the two tables. Each card's content loads on its own
+# (common.section).
+start, wt = page_filters()
 period = f"{day_label(wt)} since {fmt_date(start)}"
 PERIOD = period[0].upper() + period[1:]
 
+
 # ---- how far off: the prediction at each distance, and the timetable ----------------------
-with chart_slot, card():
+@section
+def off_chart(scope: Scope, start: date, wt: str | None) -> None:
+    with loading("pred_off", 440):
+        rows = prediction_scope_rows(start, wt, scope)
+        fig = (
+            None
+            if rows.empty
+            else countdown_off_chart(
+                rows,
+                {},
+                [ALL_ROUTES],
+                all_label=as_name(scope.label()),
+                colors={ALL_ROUTES: BRAND},
+            )
+        )
+        if fig is None:
+            st.caption(not_enough(start, wt, "measured arrivals with a prediction"))
+        else:
+            show_chart(fig)
+
+
+with card("pred_off"):
     st.subheader(
         f"Prediction accuracy{SUFFIX}{days_suffix()}",
         help=PREDICTION_OFF_NOTE + f" {PERIOD}.",
     )
-    rows = prediction_scope_rows(start, wt, scope)
-    fig0 = (
-        None
-        if rows.empty
-        else countdown_off_chart(
-            rows, {}, [ALL_ROUTES], all_label=as_name(scope.label()), colors={ALL_ROUTES: BRAND}
-        )
-    )
-    if fig0 is None:
-        st.caption(not_enough(start, wt, "measured arrivals with a prediction"))
-    else:
-        show_chart(fig0)
+    off_chart(scope, start, wt)
+filter_buttons()
 
 
 # ---- how far ahead: one choice for the time-of-day chart and both tables, its buttons shown
@@ -129,50 +146,42 @@ def ahead_choice(key: str) -> int:
 
 
 # ---- by time of day ---------------------------------------------------------------------
-with card():
-    st.subheader(
-        f"Prediction accuracy by time of day{SUFFIX}{days_suffix()}",
-        help="Predictions made about this far ahead, by the hour they were on show. Each bar "
-        "builds up: the dark part is the share right to within 2 minutes; add the middle part "
-        "for within 3 minutes; the whole bar is within 5 minutes. The space above is how often "
-        "the bus came more than 5 minutes off. (Windows under 2 minutes would be finer than an "
-        f"arrival can be timed at every stop.) Hours with fewer than {MIN_RANGE} bus arrivals "
-        f"are left out. {PERIOD}.",
-    )
-    lo = hi = ahead_choice("tod_ahead")
-    clause, params = day_sql(wt)
-    if scope.stop_id:
-        # one stop: from the arrivals themselves (the daily table has no stops)
-        where, wparams = scope.where()
-        tod = q(
-            f"""
-            select hour_local, count(*) as n,
-                   count(*) filter (where abs(error_s) <= 120) as within1,
-                   count(*) filter (where abs(error_s) <= 180) as within2,
-                   count(*) filter (where abs(error_s) <= 300) as within3
-            from marts.fct_countdown_samples
-            where in_comparison and ahead_min between %s and %s and service_date >= %s
-              {where} {clause}
-            group by 1 order by 1
-            """,
-            (lo, hi, start, *wparams, *params),
-        )
-    else:
-        tod = q(
-            f"""
-            select hour_local, sum(n)::bigint as n, sum(n_within_2min)::bigint as within1,
-                   sum(n_within_3min)::bigint as within2, sum(n_within_5min)::bigint as within3
-            from marts.mart_prediction_daily
-            where basis = 'sign' and ahead_min between %s and %s and service_date >= %s {clause}
-              {"and route_id = %s" if scope.route_id else ""}
-            group by 1 order by 1
-            """,
-            (lo, hi, start, *params, *([scope.route_id] if scope.route_id else [])),
-        )
-    tod = tod[tod["n"] >= MIN_RANGE].copy()
-    if tod.empty:
-        st.caption(not_enough(start, wt, "measured bus arrivals this far ahead"))
-    else:
+@section
+def by_hour_chart(scope: Scope, start: date, wt: str | None, ahead: int) -> None:
+    with loading("pred_tod", 450):
+        clause, params = day_sql(wt)
+        if scope.stop_id:
+            # one stop: from the arrivals themselves (the daily table has no stops)
+            where, wparams = scope.where()
+            tod = q(
+                f"""
+                select hour_local, count(*) as n,
+                       count(*) filter (where abs(error_s) <= 120) as within1,
+                       count(*) filter (where abs(error_s) <= 180) as within2,
+                       count(*) filter (where abs(error_s) <= 300) as within3
+                from marts.fct_countdown_samples
+                where in_comparison and ahead_min = %s and {since_sql(start)}
+                  {where} {clause}
+                group by 1 order by 1
+                """,
+                (ahead, *wparams, *params),
+            )
+        else:
+            tod = q(
+                f"""
+                select hour_local, sum(n)::bigint as n, sum(n_within_2min)::bigint as within1,
+                       sum(n_within_3min)::bigint as within2, sum(n_within_5min)::bigint as within3
+                from marts.mart_prediction_daily
+                where basis = 'sign' and ahead_min = %s and {since_sql(start)} {clause}
+                  {"and route_id = %s" if scope.route_id else ""}
+                group by 1 order by 1
+                """,
+                (ahead, *params, *([scope.route_id] if scope.route_id else [])),
+            )
+        tod = tod[tod["n"] >= MIN_RANGE].copy()
+        if tod.empty:
+            st.caption(not_enough(start, wt, "measured bus arrivals this far ahead"))
+            return
         # service order: 5 am first, the hours after midnight last
         tod = tod.assign(_k=tod["hour_local"].map(service_hour_key)).sort_values("_k")
         tod["Hour"] = tod["hour_local"].map(hour_label)
@@ -186,9 +195,9 @@ with card():
             ("p3", "p2", "3–5 min off", "#b3d1ee"),
         ]
         custom = list(zip(tod["p1"], tod["p2"], tod["p3"], tod["n"].astype(int), strict=False))
-        fig3 = go.Figure()
+        fig = go.Figure()
         for col, below, name, color in layers:
-            fig3.add_trace(
+            fig.add_trace(
                 go.Bar(
                     x=tod["Hour"],
                     y=tod[col] - (tod[below] if below else 0),
@@ -202,7 +211,7 @@ with card():
                     ),
                 )
             )
-        fig3.update_layout(
+        fig.update_layout(
             barmode="stack",
             yaxis_tickformat=".0%",
             yaxis_range=[0, 1],
@@ -217,14 +226,26 @@ with card():
                 "traceorder": "normal",
             },
         )
-        show_chart(fig3)
+        show_chart(fig)
+
+
+with card("pred_tod"):
+    st.subheader(
+        f"Prediction accuracy by time of day{SUFFIX}{days_suffix()}",
+        help="Predictions made about this far ahead, by the hour they were on show. Each bar "
+        "builds up: the dark part is the share right to within 2 minutes; add the middle part "
+        "for within 3 minutes; the whole bar is within 5 minutes. The space above is how often "
+        "the bus came more than 5 minutes off. (Windows under 2 minutes would be finer than an "
+        f"arrival can be timed at every stop.) Hours with fewer than {MIN_RANGE} bus arrivals "
+        f"are left out. {PERIOD}.",
+    )
+    by_hour_chart(scope, start, wt, ahead_choice("tod_ahead"))
 
 
 # ---- tables: each route, each stop -------------------------------------------------------
-SIGNED_SUMS = ", ".join(f"sum({signed_col(t)}) as {signed_col(t)}" for t in SIGNED_THRESHOLDS)
-
-
-def off_by(key: str, where: str, params: tuple, daily: bool, ahead: int) -> pd.DataFrame:
+def off_by(
+    key: str, where: str, params: tuple, daily: bool, ahead: int, start: date, wt: str | None
+) -> pd.DataFrame:
     """Average minutes off per `key` (route_id or stop_id) when the prediction said `ahead`
     minutes away (basis 'sign') and for the timetable on the same arrivals (basis 'timetable',
     counted once per arrival, so its n is the number of arrivals), for the page's period and
@@ -236,13 +257,13 @@ def off_by(key: str, where: str, params: tuple, daily: bool, ahead: int) -> pd.D
             f"""
             select {key} as id, basis, sum(n) as n,
                    sum(sum_abs_s)::float8 / nullif(sum(n), 0) as mean_abs_s,
-                   {SIGNED_SUMS}
+                   {SIGNED_COUNT_SUMS}
             from marts.{table_name}
-            where service_date >= %s {clause} {where}
+            where {since_sql(start)} {clause} {where}
               and {key} is not null and (basis = 'timetable' or ahead_min = %s)
             group by 1, 2
             """,
-            (start, *wt_params, *params, ahead),
+            (*wt_params, *params, ahead),
         )
     except Exception:  # noqa: BLE001 — the table is being rebuilt
         return pd.DataFrame()
@@ -263,6 +284,8 @@ def prediction_table(
     key: str,
     sort: str | None,
     ahead: int,
+    start: date,
+    wt: str | None,
     min_n: int = 20,
 ) -> None:
     """A table of how far off the predictions were when they said `ahead` minutes away, beside
@@ -382,64 +405,83 @@ def table_help(min_n: int) -> str:
 ROUTES_MIN = 20 if not scope.stop_id else MIN_RANGE
 STOPS_MIN = 20
 
-with card():
+
+@section
+def by_route_table(scope: Scope, start: date, wt: str | None, ahead: int) -> None:
+    with loading("pred_routes", 420):
+        if scope.stop_id:
+            by_route = off_by(
+                "route_id", "and stop_id = %s", (scope.stop_id,), False, ahead, start, wt
+            )
+        else:
+            by_route = off_by("route_id", "", (), True, ahead, start, wt)
+        prediction_table(
+            by_route,
+            [{"key": "route", "label": "Route", "width": "3.8em", "bold": True}],
+            lambda i, n: {
+                "href": f"/route?route={i}#predictions",
+                "hover": f"Route {short.get(i, i)}: measured on {n:,} bus arrivals",
+                "route": short.get(i, i),
+            },
+            key="pred_routes",
+            sort="route:asc",
+            ahead=ahead,
+            start=start,
+            wt=wt,
+            min_n=ROUTES_MIN,
+        )
+
+
+@section
+def by_stop_table(scope: Scope, start: date, wt: str | None, ahead: int) -> None:
+    with loading("pred_stops", 520):
+        by_stop = off_by(
+            "stop_id",
+            "and route_id = %s" if scope.route_id else "",
+            (scope.route_id,) if scope.route_id else (),
+            False,
+            ahead,
+            start,
+            wt,
+        )
+        names = readable_stop_names(
+            q(f"select stop_id, stop_name, stop_code from gtfs.stops where feed_version_id = {FV}")
+        )
+        name_of = dict(zip(names["stop_id"].astype(str), names["stop_name"], strict=False))
+        code_of = dict(zip(names["stop_id"].astype(str), names["stop_code"], strict=False))
+        prediction_table(
+            by_stop,
+            [{"key": "stop", "label": "Stop", "width": "minmax(12em, 2fr)", "bold": True}],
+            lambda i, n: {
+                "href": f"/stops?stop={i}#predictions",
+                "hover": f"{name_of.get(i, i)}: measured on {n:,} bus arrivals",
+                "stop": name_of.get(i, i) + (f" · #{code_of[i]}" if code_of.get(i) else ""),
+            },
+            key="pred_stops",
+            # busiest first: the stops most riders use
+            sort=None,
+            ahead=ahead,
+            start=start,
+            wt=wt,
+            min_n=STOPS_MIN,
+        )
+
+
+with card("pred_routes"):
     at_stop = f" at {scope.stop_name}" if scope.stop_id else ""
     st.subheader(
         f"Prediction accuracy by route{at_stop}{days_suffix()}", help=table_help(ROUTES_MIN)
     )
-    ahead = ahead_choice("routes_ahead")
-    if scope.stop_id:
-        by_route = off_by("route_id", "and stop_id = %s", (scope.stop_id,), False, ahead)
-    else:
-        by_route = off_by("route_id", "", (), True, ahead)
-    prediction_table(
-        by_route,
-        [{"key": "route", "label": "Route", "width": "3.8em", "bold": True}],
-        lambda i, n: {
-            "href": f"/route?route={i}#predictions",
-            "hover": f"Route {short.get(i, i)}: measured on {n:,} bus arrivals",
-            "route": short.get(i, i),
-        },
-        key="pred_routes",
-        sort="route:asc",
-        ahead=ahead,
-        min_n=ROUTES_MIN,
-    )
+    by_route_table(scope, start, wt, ahead_choice("routes_ahead"))
 
 filters_again()  # the period and days buttons again, between the two tables
 
-with card():
+with card("pred_stops"):
     on_route = f" on route {scope.route_name}" if scope.route_id else ""
     st.subheader(
         f"Prediction accuracy by stop{on_route}{days_suffix()}", help=table_help(STOPS_MIN)
     )
-    ahead = ahead_choice("stops_ahead")
-    by_stop = off_by(
-        "stop_id",
-        "and route_id = %s" if scope.route_id else "",
-        (scope.route_id,) if scope.route_id else (),
-        False,
-        ahead,
-    )
-    names = readable_stop_names(
-        q(f"select stop_id, stop_name, stop_code from gtfs.stops where feed_version_id = {FV}")
-    )
-    name_of = dict(zip(names["stop_id"].astype(str), names["stop_name"], strict=False))
-    code_of = dict(zip(names["stop_id"].astype(str), names["stop_code"], strict=False))
-    prediction_table(
-        by_stop,
-        [{"key": "stop", "label": "Stop", "width": "minmax(12em, 2fr)", "bold": True}],
-        lambda i, n: {
-            "href": f"/stops?stop={i}#predictions",
-            "hover": f"{name_of.get(i, i)}: measured on {n:,} bus arrivals",
-            "stop": name_of.get(i, i) + (f" · #{code_of[i]}" if code_of.get(i) else ""),
-        },
-        key="pred_stops",
-        # busiest first: the stops most riders use
-        sort=None,
-        ahead=ahead,
-        min_n=STOPS_MIN,
-    )
+    by_stop_table(scope, start, wt, ahead_choice("stops_ahead"))
 
 
 # ---- one stop, right now: last, as it is about one stop rather than the predictions as a
@@ -468,3 +510,4 @@ def _stop_again() -> None:
 
 
 coming_now_card(scope.stop_id, scope.stop_name, picker=_stop_again)
+data_note()

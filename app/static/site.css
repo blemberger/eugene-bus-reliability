@@ -1,0 +1,334 @@
+/* Eugene Bus Watch: the site's look, loaded once by streamlit_app.py.
+
+   Streamlit has no setting for most of this, so the rules select the data-testid names
+   Streamlit puts on its elements (checked against Streamlit 1.64) and the st-key-... classes
+   of containers the pages name. The site's own HTML (tables, tiles, the live line) uses the
+   ebw- classes at the end. Colours: blue #1f5f9e the site itself, green #1d6b48 links that
+   open another page, ink #1b2533 text (app/common.py explains the colour roles). */
+
+/* ---- page frame --------------------------------------------------------------------- */
+
+[data-testid='stMain'] { background: #f3f5f7; }
+/* a column of comfortable width, centred: on a wide monitor the charts and tables were
+   stretched to the full window */
+[data-testid='stMainBlockContainer'] {
+  padding: 5.6rem 3rem 3rem 3rem; max-width: 1320px; margin: 0 auto;
+}
+
+header[data-testid='stHeader'] { height: 4.2rem; border-bottom: 1px solid #d6dbe1; background: #ffffff; }
+header [data-testid='stToolbar'] { height: 4.2rem; align-items: center; }
+/* the site's name and menu start where the page's column starts */
+header [data-testid='stToolbar'] > div {
+  max-width: 1320px; margin: 0 auto; padding: 0 1.4rem; box-sizing: border-box;
+}
+.stLogo { height: 2.1rem; max-width: none; margin: 0 1.4rem 0 0.6rem; }
+[data-testid='stTopNavLink'] { padding: 0.3rem 0.75rem; }
+[data-testid='stTopNavLink'] p { font-size: 1.06rem; font-weight: 500; }
+[data-testid='stTopNavLink'][aria-current='page'] p { color: #1f5f9e; font-weight: 650; }
+/* Streamlit's own menu (print, record a screencast, settings) and its "running / Stop"
+   indicator: not for visitors */
+[data-testid='stMainMenu'], [data-testid='stStatusWidget'] { display: none; }
+
+/* ---- while something loads ---------------------------------------------------------- */
+
+/* a thin moving bar along the top of the window while the page works for more than a moment */
+.stApp[data-test-script-state='running']::before {
+  content: ''; position: fixed; top: 0; left: 0; width: 40%; height: 3px; background: #1f5f9e;
+  z-index: 1000002; opacity: 0; animation: ebw-loading 1.3s linear 0.7s infinite;
+}
+@keyframes ebw-loading { 0% { left: -40%; opacity: 1; } 100% { left: 100%; opacity: 1; } }
+/* What a card showed stays while its new content is fetched (another period, another route),
+   dimmed if that takes more than a moment, so it is clear the numbers are about to change. */
+[data-stale='true'] { opacity: 0.45 !important; transition: opacity 0.2s ease 0.35s !important; }
+/* the live sections redraw every few seconds; dimming them made the map flash */
+[class*='st-key-live_'] [data-stale='true'] { opacity: 1 !important; transition: none !important; }
+/* the placeholder that holds a chart's or table's place on the first draw (common.loading) */
+[data-testid='stSkeletonElement'] { border-radius: 10px; }
+
+/* ---- type --------------------------------------------------------------------------- */
+
+h1 { font-size: 2.15rem !important; letter-spacing: -0.012em; line-height: 1.18 !important; padding-bottom: 0.35rem !important; }
+h3 { font-size: 1.4rem !important; letter-spacing: -0.005em; }
+[data-testid='stCaptionContainer'] { font-size: 0.95rem; }
+/* one line under a page's title saying what the page is */
+.ebw-lede { font-size: 1.08rem; color: #4a5565; margin: -0.35rem 0 0.2rem; max-width: 52rem; }
+/* Streamlit's link-to-this-heading icon: headings change with the choices on a page, so such
+   a link would break */
+[data-testid='stHeaderActionElements'] a[aria-label='Link to heading'] { display: none; }
+/* a link that opens a page at a section (#predictions) leaves its heading clear of the top bar */
+h3[id] { scroll-margin-top: 5.5rem; }
+/* the label above every control (Stop, Period, Days, Direction): bold, the control's name */
+[data-testid='stWidgetLabel'] p { font-size: 1rem !important; font-weight: 650; color: #262730; }
+
+/* ---- cards -------------------------------------------------------------------------- */
+
+[class*='st-key-card_'] {
+  background: #ffffff; border: 1px solid #e1e5ea !important; border-radius: 12px !important;
+  box-shadow: 0 1px 2px rgba(20, 30, 45, 0.05); padding: 1.15rem 1.35rem 1.25rem 1.35rem;
+}
+/* the headline numbers at the top of a page: a row of four, each in its own tile */
+[class*='st-key-headline_'] [data-testid='stMetric'] {
+  background: #ffffff; border: 1px solid #e1e5ea; border-radius: 12px;
+  box-shadow: 0 1px 2px rgba(20, 30, 45, 0.05); padding: 0.85rem 1.1rem 0.9rem;
+}
+[class*='st-key-headline_'] [data-testid='stMetricValue'] { font-size: 1.9rem; font-weight: 650; color: #1b2533; }
+[class*='st-key-headline_'] [data-testid='stMetricLabel'] p { font-size: 0.95rem; color: #4a5565; }
+/* a long label ("Typical bus on this route vs timetable") wraps instead of ending in "…";
+   the four tiles of a row stay the same height */
+[class*='st-key-headline_'] [data-testid='stMetricLabel'] p,
+[class*='st-key-headline_'] [data-testid='stMetricLabel'] div { white-space: normal; overflow: visible; }
+[class*='st-key-headline_'] [data-testid='stColumn'] > [data-testid='stVerticalBlock'],
+[class*='st-key-headline_'] [data-testid='stColumn'] [data-testid='stElementContainer'],
+[class*='st-key-headline_'] [data-testid='stMetric'] { height: 100%; box-sizing: border-box; }
+/* ...and their numbers on one line: the label at the top of its tile, the number at the foot */
+[class*='st-key-headline_'] [data-testid='stMetric'] > div {
+  flex: 1; height: 100%; align-self: stretch; display: flex; flex-direction: column; justify-content: space-between;
+}
+/* a number is never cut short with "…" (Streamlit's default): on a narrow tile it wraps */
+[class*='st-key-headline_'] [data-testid='stMetricValue'],
+[class*='st-key-headline_'] [data-testid='stMetricValue'] * { white-space: normal; overflow: visible; text-overflow: clip; }
+/* a folded timetable: its heading a size under a card's title; inside, the days it shows */
+[class*='st-key-ttcard_'] [data-testid='stExpander'] summary p { font-size: 1.2rem; font-weight: 600; }
+.ebw-ttday { font-size: 1.15rem; font-weight: 700; color: #262730; }
+.ebw-ttday span { font-size: 0.95rem; font-weight: 400; color: #6b7280; margin-left: 0.6rem; }
+/* the period and days buttons repeated further down a long page (common.filters_again) */
+[class*='st-key-filters_again'] { margin-top: 0.6rem; }
+
+/* ---- buttons and links -------------------------------------------------------------- */
+
+[data-testid='stButtonGroup'] button { font-size: 1.05rem; min-height: 2.6rem; padding: 0.4rem 1.05rem; }
+[data-testid^='stBaseButton'] { min-height: 2.75rem; font-size: 1.05rem; padding: 0.45rem 1.1rem; }
+/* a link to another page ("See all stops →", "Report card for route 11 →"): an outlined
+   button in the green of every such link */
+[data-testid='stPageLink'] a {
+  display: inline-flex; width: auto; border: 2px solid #1d6b48; border-radius: 8px;
+  background: #ffffff; padding: 0.35rem 1rem; min-height: 2.6rem;
+}
+[data-testid='stPageLink'] a:hover { background: #e8f3ee; }
+[data-testid='stPageLink'] p { font-size: 1.05rem; font-weight: 650; color: #1d6b48; }
+/* the way back from a report card to every route or stop (common.back_button): the same
+   shape in the site's blue, the first thing on the page */
+[class*='st-key-backlink'] a, [class*='st-key-backlink'] button {
+  display: inline-flex; width: auto; border: 2px solid #1f5f9e !important; border-radius: 8px;
+  background: #ffffff; padding: 0.4rem 1.1rem !important; min-height: 2.8rem;
+}
+[class*='st-key-backlink'] a:hover, [class*='st-key-backlink'] button:hover { background: #eaf1f9; }
+[class*='st-key-backlink'] p { font-size: 1.12rem !important; font-weight: 700; color: #1f5f9e; }
+/* Everything that can be clicked answers the pointer: a link button or card lifts a little
+   under the mouse and sinks when pressed (on a phone, the press is the only feedback a tap
+   gets), and the keyboard's focus shows as a clear ring. */
+[data-testid='stPageLink'] a, [class*='st-key-backlink'] a, [class*='st-key-backlink'] button,
+[data-testid='stBaseButton-secondary'], [data-testid='stBaseButton-primary'] {
+  transition: background-color 0.12s, box-shadow 0.12s, transform 0.12s;
+}
+[data-testid='stPageLink'] a:hover, [class*='st-key-backlink'] a:hover, [class*='st-key-backlink'] button:hover,
+[data-testid='stBaseButton-secondary']:hover, [data-testid='stBaseButton-primary']:hover {
+  box-shadow: 0 3px 8px rgba(20, 30, 45, 0.16); transform: translateY(-1px);
+}
+[data-testid='stPageLink'] a:active, [class*='st-key-backlink'] a:active, [class*='st-key-backlink'] button:active,
+[data-testid='stBaseButton-secondary']:active, [data-testid='stBaseButton-primary']:active {
+  box-shadow: 0 1px 2px rgba(20, 30, 45, 0.18); transform: translateY(1px);
+}
+[data-testid='stPageLink'] a:focus-visible, [class*='st-key-backlink'] a:focus-visible {
+  outline: 3px solid rgba(31, 95, 158, 0.45); outline-offset: 2px;
+}
+/* the period, days, route and direction buttons: a press darkens them for a moment */
+[data-testid='stButtonGroup'] button { transition: background-color 0.12s, box-shadow 0.12s; }
+[data-testid='stButtonGroup'] button:hover { box-shadow: 0 2px 6px rgba(20, 30, 45, 0.14); }
+[data-testid='stButtonGroup'] button:active { box-shadow: inset 0 2px 4px rgba(20, 30, 45, 0.2); }
+/* no movement for visitors who ask their system for less motion */
+@media (prefers-reduced-motion: reduce) {
+  [data-testid='stPageLink'] a, [class*='st-key-backlink'] a, [class*='st-key-backlink'] button,
+  [data-testid='stBaseButton-secondary'], [data-testid='stBaseButton-primary'], .ebw-tile, a.ebw-r {
+    transition: none !important; transform: none !important;
+  }
+  .stApp[data-test-script-state='running']::before { animation: none; }
+}
+
+/* ---- the menu on a narrow screen ---------------------------------------------------- */
+
+/* Streamlit folds the top links into a side drawer: the usual three-line menu button at the
+   far left of the bar, before the site's name; in the drawer a plain X closes it, and the
+   links are big enough to tap */
+div:has(> [data-testid='stExpandSidebarButton']) { order: -1; margin-right: 0.5rem; }
+[data-testid='stExpandSidebarButton'] {
+  width: 2.6rem; height: 2.6rem; border: 1px solid #cfd6de; border-radius: 8px;
+  background: #ffffff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M3 6h18M3 12h18M3 18h18' stroke='%231b2533' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E") center / 1.4rem no-repeat;
+}
+[data-testid='stExpandSidebarButton'] > *, [data-testid='stSidebarCollapseButton'] button > * { display: none; }
+[data-testid='stSidebarCollapseButton'] button {
+  width: 2.6rem; height: 2.6rem;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M6 6l12 12M18 6L6 18' stroke='%231b2533' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E") center / 1.3rem no-repeat;
+}
+[data-testid='stSidebarNavLink'] { min-height: 3rem; }
+[data-testid='stSidebarNavLink'] span { font-size: 1.1rem; }
+
+/* ---- the live line: a ring that fills toward LTD's next update (common.live_status_line;
+   site.js keeps it counting) ----------------------------------------------------------- */
+
+.ebw-live { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0 0 4px 0; }
+.ebw-ring {
+  flex: none; display: inline-block; width: 22px; height: 22px; border-radius: 50%;
+  background: conic-gradient(var(--c, #1f5f9e) var(--done, 0%), #dce7f3 0);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 5px), #000 calc(100% - 4px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 5px), #000 calc(100% - 4px));
+}
+.ebw-live-h { font-size: 16px; font-weight: 700; color: var(--c, #1f5f9e); }
+.ebw-live-s { font-size: 14px; color: #666; }
+
+/* ---- the foot of every page (common.data_note) -------------------------------------- */
+
+.ebw-foot { color: #5f6368; font-size: 0.93rem; line-height: 1.55; padding: 0.2rem 0 1rem; }
+.ebw-foot p { margin: 0 0 0.45rem; }
+.ebw-foot a { color: #1f5f9e; text-decoration: none; }
+.ebw-foot a:hover { text-decoration: underline; }
+.ebw-foot nav { display: flex; flex-wrap: wrap; gap: 0.25rem 1.25rem; }
+
+/* ---- narrower windows --------------------------------------------------------------- */
+
+@media (max-width: 1100px) {
+  [class*='st-key-headline_'] [data-testid='stMetricValue'] { font-size: 1.5rem; }
+}
+
+/* ---- phones ------------------------------------------------------------------------- */
+
+@media (max-width: 640px) {
+  .stLogo { height: 1.7rem; margin: 0 0.4rem 0 0.2rem; }
+  header[data-testid='stHeader'], header [data-testid='stToolbar'] { height: 3.8rem; }
+  header [data-testid='stToolbar'] > div { padding: 0; }
+  [data-testid='stMainBlockContainer'] { padding: 4.8rem 0.6rem 3rem 0.6rem !important; }
+  [class*='st-key-card_'] { padding: 0.8rem 0.8rem 0.9rem 0.8rem; }
+  h1 { font-size: 1.75rem !important; line-height: 1.2 !important; }
+  h2, h3 { font-size: 1.3rem !important; }
+  [class*='st-key-ttcard_'] [data-testid='stExpander'] summary p { font-size: 1.1rem; }
+  [data-testid='stPageLink'] p { white-space: normal; }
+  /* the four headline numbers two by two, not one per row down the screen */
+  [data-testid='stHorizontalBlock']:has([data-testid='stMetric']) { flex-wrap: wrap; flex-direction: row; gap: 0.6rem 0.8rem; }
+  [data-testid='stHorizontalBlock']:has([data-testid='stMetric']) > [data-testid='stColumn'] {
+    flex: 1 1 calc(50% - 0.8rem) !important; width: calc(50% - 0.8rem) !important;
+    min-width: calc(50% - 0.8rem) !important;
+  }
+  [data-testid='stMetricValue'] { font-size: 1.6rem; }
+  /* in its tile a headline number has less room: sized so "1.1 min late" stays on one line */
+  [class*='st-key-headline_'] [data-testid='stMetricValue'] { font-size: 1.35rem; }
+  [class*='st-key-headline_'] [data-testid='stMetric'] { padding: 0.6rem 0.7rem 0.65rem; }
+  [data-testid='stMetricLabel'] p, [data-testid='stMetricLabel'] div { white-space: normal !important; overflow: visible !important; }
+  [data-testid='stButtonGroup'] button { font-size: 0.98rem; min-height: 2.4rem; padding: 0.3rem 0.8rem; }
+}
+
+/* the narrowest phones */
+@media (max-width: 380px) {
+  [class*='st-key-headline_'] [data-testid='stMetricValue'] { font-size: 1.15rem; }
+}
+
+/* ---- cards that open a report card (common.nav_tiles) ------------------------------- */
+
+.ebw-tiles { display: grid; gap: 0.5rem; }
+.ebw-tiles.route { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.ebw-tiles.stop { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 1100px) {
+  .ebw-tiles.route { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .ebw-tiles.stop { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 800px) { .ebw-tiles.stop { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 640px) {
+  .ebw-tiles.route { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ebw-tiles.stop { grid-template-columns: minmax(0, 1fr); }
+}
+.ebw-tile {
+  display: flex; align-items: center; gap: 0.5rem; padding: 0.45rem 0.65rem;
+  border: 1px solid #cfd6de; border-left: 4px solid var(--edge); border-radius: 6px;
+  background: #fff; color: #262730; text-decoration: none; line-height: 1.25; min-width: 0;
+  transition: background-color 0.12s, box-shadow 0.12s, transform 0.12s;
+}
+.ebw-tile:hover {
+  background: #f1f5f8; border-color: var(--edge); box-shadow: 0 3px 8px rgba(20, 30, 45, 0.14);
+  transform: translateY(-1px);
+}
+.ebw-tile:active { box-shadow: 0 1px 2px rgba(20, 30, 45, 0.16); transform: translateY(1px); }
+.ebw-tile:focus-visible { outline: 3px solid rgba(31, 95, 158, 0.45); outline-offset: 2px; }
+.ebw-tile .ebw-go { transition: transform 0.12s; margin-left: auto; font-size: 1.05rem; }
+.ebw-tile:hover .ebw-go { transform: translateX(3px); }
+.ebw-tile b { font-size: 1rem; }
+.ebw-tile > span:first-child { min-width: 0; overflow: hidden; }
+.ebw-tile small {
+  display: block; color: #666; font-size: 0.85rem; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* a long stop name wraps (all tiles in a row grow together) rather than hiding the number */
+.ebw-tile .ebw-one { display: block; overflow-wrap: anywhere; }
+.ebw-tile .ebw-code { color: #666; font-weight: 400; white-space: nowrap; }
+
+/* ---- tables whose rows are links and whose columns sort (common.link_table) --------- */
+
+/* One grid for the whole table: every row (the header too) is a subgrid of it, so a column's
+   heading and its values always share one width and line up exactly, however long any value. */
+.ebw-t {
+  display: grid; grid-template-columns: var(--cols); column-gap: 14px; align-content: start;
+  border: 1px solid #e3e6ea; border-radius: 10px; overflow: auto; font-size: 15px;
+}
+.ebw-r {
+  display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center;
+  padding: 7px 12px; border-bottom: 1px solid #eef0f2; color: #262730; text-decoration: none;
+  background: var(--z, var(--p, #fff));
+}
+a.ebw-r { transition: background-color 0.12s; }
+a.ebw-r:hover { background: #eaf1f9; }
+/* pressed (on a phone, the only feedback a tap gets): a shade darker */
+a.ebw-r:active, a.ebw-r:active > :first-child { background: #d9e6f3; }
+a.ebw-r:focus-visible { outline: 3px solid rgba(31, 95, 158, 0.45); outline-offset: -3px; }
+a.ebw-r .ebw-go { transition: transform 0.12s; }
+a.ebw-r:hover .ebw-go { transform: translateX(3px); }
+.ebw-h {
+  position: sticky; top: 0; order: -1; background: #f6f8f9; font-weight: 600;
+  align-items: stretch; font-size: 13px; color: #555; z-index: 1; padding: 0 12px;
+}
+/* a heading on one line, centred over its column (names, left, over theirs); the whole
+   heading, gaps beside it included, is the button that sorts by it */
+.ebw-h > div { white-space: nowrap; display: flex; align-items: flex-end; justify-content: center; padding: 7px 0; }
+.ebw-h > div.ebw-left { justify-content: flex-start; }
+.ebw-h > div.ebw-hc { padding: 0; }
+.ebw-h label {
+  cursor: pointer; user-select: none; display: flex; align-items: flex-end;
+  justify-content: inherit; width: calc(100% + 14px); margin: 0 -7px; padding: 7px;
+  box-sizing: border-box;
+}
+.ebw-h label:hover { color: #1f5f9e; background: #edf1f5; }
+.ebw-so::after { content: ' ↕'; color: #b5b5b5; }
+.ebw-sr { display: none; }
+.ebw-n { text-align: center; font-variant-numeric: tabular-nums; }
+.ebw-c { text-align: center; }
+/* "Report →" at the end of a row, and the arrow of a card: the green of every link that opens
+   another page */
+.ebw-go { color: #1d6b48; font-weight: 700; text-align: right; white-space: nowrap; }
+.ebw-go-t { font-weight: 600; font-size: 13px; }
+.ebw-k { font-weight: 700; }
+.ebw-s { color: #666; font-size: 14px; }
+.ebw-g { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+/* the strip takes the column's width less the numbers beside it ("−1 to 5 min", 86 px), the
+   same width in every row so the strips share one scale */
+.ebw-x { position: relative; display: block; flex: 1 1 auto; min-width: 70px; height: 16px; }
+.ebw-g > .ebw-s { flex: 0 0 86px; }
+.ebw-x > span { position: absolute; display: block; }
+/* on time: a dashed dark grey line running down through every row (as in the charts) */
+.ebw-x0 { top: -10px; width: 0; margin-left: -1px; height: calc(100% + 20px); border-left: 2px dashed #4b5563; }
+.ebw-x1 { top: 4px; height: 8px; border-radius: 3px; background: #9cc0e0; }
+.ebw-x2 { top: 0; width: 4px; height: 16px; border-radius: 1px; background: #123f6b; }
+/* the first column (the route or stop) stays in place while the rest scroll sideways, on a
+   phone or any window too narrow for the whole table */
+.ebw-r > :first-child {
+  position: sticky; left: 0; z-index: 1; background: var(--z, var(--p, #fff));
+  margin-left: -12px; padding-left: 12px; align-self: stretch; display: flex; align-items: center;
+}
+.ebw-h > :first-child { background: #f6f8f9; z-index: 2; }
+.ebw-h > div.ebw-hc:first-child { padding-left: 12px; }
+a.ebw-r:hover > :first-child { background: #eaf1f9; }
+.ebw-r > .ebw-n:first-child { justify-content: center; }
+/* a phone shows the same table as a computer (every column, the numbers beside the strips),
+   scrolled sideways inside its box; only the type is a little smaller */
+@media (max-width: 640px) { .ebw-t { font-size: 14px; } }
+
+/* ---- long text ---------------------------------------------------------------------- */
+
+/* the definitions on Data & methods: lines of a length that reads easily */
+.st-key-card_methods_how [data-testid='stMarkdownContainer'] { max-width: 52rem; }
