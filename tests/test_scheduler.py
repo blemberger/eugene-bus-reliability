@@ -1,6 +1,7 @@
-"""The scheduler's choice between an incremental build and a full refresh."""
+"""The scheduler's update: what it runs, and what it does when dbt fails or hangs."""
 
 import json
+import subprocess
 
 from eugene_bus_reliability import scheduler
 
@@ -43,3 +44,69 @@ def test_models_built_ok_ignores_failing_tests(tmp_path, monkeypatch):
     assert scheduler.models_built_ok()
     results.write_text(json.dumps({"results": [{"unique_id": "model.p.a", "status": "error"}]}))
     assert not scheduler.models_built_ok()
+
+
+def _built(tmp_path):
+    (tmp_path / "target").mkdir()
+    (tmp_path / "target" / "run_results.json").write_text(
+        json.dumps({"results": [{"unique_id": "model.p.a", "status": "success"}]})
+    )
+
+
+def test_a_changed_model_never_makes_the_update_recompute_past_days(tmp_path, monkeypatch):
+    """Any change under dbt/ used to turn the next build into `--full-refresh` (all history as
+    one job). The update is a plain `dbt build` whatever the files say."""
+    make_project(tmp_path)
+    _built(tmp_path)
+    monkeypatch.setattr(scheduler, "DBT_DIR", tmp_path)
+    calls = []
+
+    def fake_dbt(args, timeout):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, stdout="Done.", stderr="")
+
+    monkeypatch.setattr(scheduler, "_dbt", fake_dbt)
+    assert scheduler.run_dbt_build(None)
+    (tmp_path / "models" / "a.sql").write_text("select 2")
+    (tmp_path / "dbt_project.yml").write_text("name: y\n")
+    assert scheduler.run_dbt_build(None)
+    assert calls == [["build"], ["build"]]
+
+
+def test_an_update_that_hangs_is_recorded_and_the_scheduler_carries_on(tmp_path, monkeypatch):
+    make_project(tmp_path)
+    _built(tmp_path)
+    monkeypatch.setattr(scheduler, "DBT_DIR", tmp_path)
+    failures = []
+
+    def hanging_dbt(args, timeout):
+        raise subprocess.TimeoutExpired(args, timeout)
+
+    monkeypatch.setattr(scheduler, "_dbt", hanging_dbt)
+    monkeypatch.setattr(
+        scheduler,
+        "record_failure",
+        lambda settings, full, version, message: failures.append(message),
+    )
+    assert (
+        scheduler.run_dbt_build(None) is False
+    )  # no exception: the loop goes on to the next build
+    assert len(failures) == 1 and "cut off" in failures[0]
+
+
+def test_dbt_connections_ask_postgres_to_cancel_queries_whose_dbt_has_died(tmp_path, monkeypatch):
+    make_project(tmp_path)
+    monkeypatch.setattr(scheduler, "DBT_DIR", tmp_path)
+    monkeypatch.setenv("PGOPTIONS", "-c statement_timeout=0")
+    seen = {}
+
+    def fake_run(cmd, env, **kwargs):
+        seen["cmd"], seen["env"] = cmd, env
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(scheduler.subprocess, "run", fake_run)
+    scheduler._dbt(["build"], timeout=5)
+    assert seen["cmd"][:2] == ["dbt", "build"] and "--full-refresh" not in seen["cmd"]
+    assert (
+        seen["env"]["PGOPTIONS"] == "-c statement_timeout=0 -c client_connection_check_interval=10s"
+    )

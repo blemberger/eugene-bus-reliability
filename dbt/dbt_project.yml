@@ -13,7 +13,7 @@ vars:
   # Industry-convention on-time window (TCRP): no more than 1 min early, 5 min late.
   early_seconds: 60
   late_seconds: 300
-  # A full refresh (macros/incremental.sql) computes this many days of history.
+  # The first build of a new database (macros/incremental.sql) computes this many days of history.
   lookback_days: 120
   # Routes whose scheduled headway is at most this are judged on headway adherence, not on-time.
   frequent_headway_seconds: 1200
@@ -62,7 +62,8 @@ models:
     # need current statistics too.
     # When a model built a day at a time gains or loses a column, an ordinary build changes
     # the table to match (the default is to fail on a removed column and ignore an added one).
-    # The scheduler's full refresh after a code change then fills every day in.
+    # Earlier days keep an added column empty until they are recomputed (docs/deploy.md,
+    # "Recomputing past days").
     intermediate:
       +materialized: table
       +schema: intermediate

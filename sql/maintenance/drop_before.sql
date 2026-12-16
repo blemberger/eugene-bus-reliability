@@ -52,7 +52,9 @@ $$;
 delete from rt.fetch_unchanged
     where hour < (:'before'::date)::timestamp at time zone 'America/Los_Angeles';
 
--- the next analysis build recomputes every day from what remains (a full refresh)
+-- This used to make the next analysis build recompute every day from what remains. The
+-- scheduler no longer does that (docs/deploy.md, "Recomputing past days"), so the make command
+-- for this script is switched off: the analysis tables would keep the deleted days.
 create table if not exists analytics.build_code (version text, refreshed_at timestamptz);
 delete from analytics.build_code;
 commit;

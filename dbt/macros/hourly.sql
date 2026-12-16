@@ -2,8 +2,8 @@
   Summary tables over all history (medians and percentiles, which can't be built up a day at
   a time) are recomputed at most once an hour instead of at every 15-minute build: an hour of
   new data barely moves numbers over days or weeks, and these were most of an ordinary build's
-  time. A full refresh (first build, analysis code changed, `make server-full-refresh`) always
-  recomputes them.
+  time. The first build of a new database (and `dbt build --full-refresh`) always computes
+  them.
 
   Use: config(**hourly_config()) and wrap the model's query with hourly_start() / hourly_end().
   Every row gets refresh_key = 1 and built_at; when the table is less than 55 minutes old the

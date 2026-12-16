@@ -4,8 +4,9 @@
   which can still get late reports until the 3 am rollover) plus any newer ones, and keeps the
   rest. A finished day doesn't change, so recomputing it every 15 minutes was wasted work.
 
-  The first build, and any build after the analysis code changes (the scheduler checks, see
-  eugene_bus_reliability/scheduler.py), is a full refresh over the lookback window instead.
+  The first build of a new database computes the whole lookback window instead (so does
+  `dbt build --full-refresh`, which the scheduler never runs: docs/deploy.md, "Recomputing
+  past days").
 
   recent_start()    ->  the first service date this build computes.
   recent_days(col)  ->  a SQL condition on col, the service date column of the model's input.

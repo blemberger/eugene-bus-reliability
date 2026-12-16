@@ -79,14 +79,35 @@ make deploy
 
 It checks that the laptop matches GitHub, then on the server: pulls the code, applies any
 new migrations, rebuilds and restarts what changed, and reloads Caddy. The database and
-the raw archive are untouched. Model changes take effect at the next 15-minute build, or
-immediately with `make server-dbt-build` run on the server. When the analysis code changed,
-that build recomputes every day (a full refresh, 10-20 minutes); other builds recompute only
-the last two days. `make deploy` waits for that and ends with `READY`; `make wait-ready` from
-the laptop does the same wait at any time. Ctrl+C stops only the waiting, never the rebuild.
+the raw archive are untouched. Model changes take effect at the next 15-minute update, or
+immediately with `make server-dbt-build` run on the server. Every update recomputes the last
+two service days and nothing older. `make deploy` then watches the first update on the new
+code, naming the step in progress once a minute, and ends with `READY` or with a line saying
+what happened instead. Ctrl+C stops only the watching, never the update.
+
+### Recomputing past days
+
+A deploy never recomputes past days. Until December 2026 any change to a file under `dbt/`
+made the next build recompute all of them as one job (`dbt build --full-refresh`). That took
+17 to 37 minutes in October. On 80 days of history the step that builds `fct_stop_events` ran
+for 7.5 hours without finishing: Postgres expected 1 row where there were 2.7 million and
+re-read the bus positions once per row. The job was cut off at its 3-hour limit and retried,
+the database query of each cut-off attempt kept running and blocked the next, and the site
+showed 9-hour-old numbers until the job was stopped by hand.
+
+So a change to how a number is calculated now applies from the day it is deployed, and
+earlier days keep the old calculation until they are recomputed. `make server-full-refresh`
+and `make server-drop-before` (which relied on that job) are switched off. Recomputing history
+needs a command that works through it a few service days at a time, the size of query every
+update already runs; it has not been written yet.
 
 ## 5. Checking on it
 
+- **Laptop:** `make status` shows where things stand on one screen: when the last update
+  finished and whether it had errors, whether one is running now and how long its current
+  step has taken against that step's usual time, any database query running over 20 minutes,
+  when bus positions last arrived, and how long updates take now against the week before. It
+  only reads. Start here when something seems off.
 - **Laptop:** `make fetch-dump` builds a full diagnostic snapshot on the server (collection
   health, outages, the analysis, every page rendered, memory, disk, log errors) and
   copies it to `dump.txt`.

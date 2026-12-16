@@ -55,9 +55,14 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser(
         "wait-ready",
-        help="wait until the analysis is rebuilt for the current code, printing progress",
+        help="watch the first update since the scheduler (re)started; ends with READY or what happened instead",
     )
-    p.add_argument("--timeout", type=int, default=60, help="give up after this many minutes")
+    p.add_argument("--timeout", type=int, default=45, help="stop watching after this many minutes")
+
+    sub.add_parser(
+        "status",
+        help="where things stand: the last update, what is running now, anything stuck, update times",
+    )
 
     args = parser.parse_args(argv)
     logging.basicConfig(
@@ -128,3 +133,7 @@ def main(argv: list[str] | None = None) -> None:
         from eugene_bus_reliability import scheduler
 
         sys.exit(scheduler.wait_ready(settings, timeout_minutes=args.timeout))
+    elif args.cmd == "status":
+        from eugene_bus_reliability import status
+
+        print(status.report(settings))

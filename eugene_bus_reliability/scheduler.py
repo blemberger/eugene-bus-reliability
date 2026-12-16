@@ -4,8 +4,9 @@ Runs forever in its own container (docker compose service `scheduler`):
   * every 15 min — `dbt build` (observed arrivals, marts, tests), then
                    `dbt source freshness` (logs a warning if collection has stalled);
                    DBT_BUILD_EVERY_MINUTES changes the interval. Most models recompute only
-                   the latest two service days (dbt/macros/incremental.sql); when the analysis
-                   code has changed since the last full refresh, the build is a full refresh
+                   the latest two service days (dbt/macros/incremental.sql). The scheduler
+                   never recomputes past days on its own: on 80 days of history that is hours
+                   of work, and a deploy once started it without anyone asking
   * after a build, at most every 6 h — the plain report pages for search engines
                    (static_site.py), written to STATIC_SITE_DIR for Caddy to serve
   * every day    — reload the static schedule if LTD published a new one,
@@ -24,11 +25,10 @@ import subprocess
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import psycopg
 
-from eugene_bus_reliability import gtfs_static, static_site
+from eugene_bus_reliability import gtfs_static, static_site, status
 from eugene_bus_reliability.config import Settings
 
 log = logging.getLogger(__name__)
@@ -39,15 +39,28 @@ MAINTENANCE_SQL = Path(
 )
 
 
+# An ordinary update takes 5 to 15 minutes; the first build of a new database computes every day.
+BUILD_TIMEOUT_S = 3600 * 3
+
+# Every dbt connection asks Postgres to check, every 10 seconds, that dbt is still there, and to
+# cancel the query when it is not. Without this a query outlives a dbt that was cut off (the
+# timeout below, a container restart): it runs on for hours and blocks the builds after it.
+ORPHAN_GUARD = "-c client_connection_check_interval=10s"
+
+
 def _dbt(args: list[str], timeout: int) -> subprocess.CompletedProcess:
-    env = {**os.environ, "DBT_PROFILES_DIR": str(DBT_DIR)}
+    env = {
+        **os.environ,
+        "DBT_PROFILES_DIR": str(DBT_DIR),
+        "PGOPTIONS": f"{os.environ.get('PGOPTIONS', '')} {ORPHAN_GUARD}".strip(),
+    }
     cmd = ["dbt", *args, "--project-dir", str(DBT_DIR), "--no-use-colors"]
     return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
 
 
 def analysis_code_version() -> str:
-    """A fingerprint of everything that decides what the analysis computes: the dbt models,
-    macros, tests and project file."""
+    """A fingerprint of the dbt models, macros, tests and project file. It tells a failure of
+    the code now deployed from an earlier version's (record_failure, wait_ready)."""
     h = hashlib.sha256()
     files = [DBT_DIR / "dbt_project.yml"] + [
         p
@@ -58,20 +71,6 @@ def analysis_code_version() -> str:
     for p in files:
         h.update(str(p.relative_to(DBT_DIR)).encode() + b"\0" + p.read_bytes() + b"\0")
     return h.hexdigest()[:16]
-
-
-def refreshed_version(settings: Settings) -> str | None:
-    """The code version of the last successful full refresh (None: never, or reset by
-    `make server-full-refresh` / the drop-before cleanup, which delete it)."""
-    with psycopg.connect(settings.database_url) as conn:
-        conn.execute("create schema if not exists analytics")
-        conn.execute(
-            "create table if not exists analytics.build_code (version text, refreshed_at timestamptz)"
-        )
-        row = conn.execute(
-            "select version from analytics.build_code order by refreshed_at desc limit 1"
-        ).fetchone()
-    return row[0] if row else None
 
 
 def models_built_ok() -> bool:
@@ -106,10 +105,23 @@ def record_failure(settings: Settings, full: bool, version: str, message: str) -
 
 
 def run_dbt_build(settings: Settings) -> bool:
+    """One update: `dbt build`. Never `--full-refresh`: past days are not recomputed here
+    (on a new database the tables don't exist yet, so a plain build computes every day)."""
     version = analysis_code_version()
-    full = refreshed_version(settings) != version
-    log.info("dbt build starting%s", " (full refresh: analysis code changed)" if full else "")
-    result = _dbt(["build", "--full-refresh"] if full else ["build"], timeout=3600 * 3)
+    log.info("dbt build starting")
+    try:
+        result = _dbt(["build"], timeout=BUILD_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        minutes = BUILD_TIMEOUT_S // 60
+        log.error(
+            "dbt build CUT OFF after %d minutes without finishing; its database queries are "
+            "cancelled within seconds. The next build starts on schedule.",
+            minutes,
+        )
+        record_failure(
+            settings, False, version, f"cut off after {minutes} minutes without finishing"
+        )
+        return False
     tail = "\n".join(result.stdout.splitlines()[-15:])
     if result.returncode == 0:
         log.info("dbt build finished\n%s", tail)
@@ -117,109 +129,121 @@ def run_dbt_build(settings: Settings) -> bool:
         log.error(
             "dbt build FAILED (exit %s)\n%s\n%s", result.returncode, tail, result.stderr[-2000:]
         )
-        record_failure(settings, full, version, (tail + "\n" + result.stderr[-1000:]).strip())
-    if full and models_built_ok():
-        with psycopg.connect(settings.database_url) as conn:
-            conn.execute("delete from analytics.build_code")
-            conn.execute(
-                "insert into analytics.build_code (version, refreshed_at) values (%s, now())",
-                (version,),
-            )
+        record_failure(settings, False, version, (tail + "\n" + result.stderr[-1000:]).strip())
     return models_built_ok()
 
 
-LOCAL_TZ = ZoneInfo("America/Los_Angeles")
+def scheduler_started() -> datetime | None:
+    """When this container's first process started (None where /proc can't say)."""
+    try:
+        ticks = int(Path("/proc/1/stat").read_text().rsplit(")", 1)[1].split()[19])
+        boot = next(
+            int(line.split()[1])
+            for line in Path("/proc/stat").read_text().splitlines()
+            if line.startswith("btime ")
+        )
+        return datetime.fromtimestamp(boot + ticks / os.sysconf("SC_CLK_TCK"), tz=UTC)
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
 
 
-def _clock(ts: datetime) -> str:
-    return ts.astimezone(LOCAL_TZ).strftime("%-I:%M %p").lower()
-
-
-def wait_ready(settings: Settings, timeout_minutes: int = 60, poll_seconds: int = 15) -> int:
-    """Block until the analysis has been fully rebuilt for the code now deployed (the
-    scheduler's full refresh after a code change or `make server-full-refresh`), printing what
-    it is doing about once a minute. Returns 0 when ready, 1 if a rebuild failed or on timeout.
-    Safe to stop with Ctrl+C at any time: it only watches."""
+def wait_ready(
+    settings: Settings,
+    timeout_minutes: int = 45,
+    poll_seconds: int = 15,
+    since: datetime | None = None,
+) -> int:
+    """Watch the first update the scheduler runs after it (re)started (`since`: when that was),
+    which is the first one on newly deployed code. Prints one line a minute naming the step in
+    progress, and always ends with a line in capitals that says what state things are in:
+    READY (returns 0), FAILED, STILL RUNNING or NO UPDATE HAS STARTED (1). It only watches:
+    Ctrl+C, or its own time limit, never stops the update itself."""
+    since = since or scheduler_started() or datetime.now(tz=UTC)
     version = analysis_code_version()
     began = datetime.now(tz=UTC)
     last_print = None
     while True:
-        if refreshed_version(settings) == version:
-            with psycopg.connect(settings.database_url) as conn:
-                row = conn.execute(
-                    "select max(finished_at) from analytics.build_log where full_refresh"
-                ).fetchone()
-            when = f" (rebuilt at {_clock(row[0])})" if row and row[0] else ""
-            print(f"READY: the analysis is up to date with the deployed code{when}.", flush=True)
-            return 0
+        done = running = crashed = usual = None
         with psycopg.connect(settings.database_url) as conn:
-            running = conn.execute(
-                """select started_at from analytics.build_log
-                   where finished_at is null and full_refresh and started_at > now() - interval '3 hours'
-                   order by started_at desc limit 1"""
-            ).fetchone()
-            failed = conn.execute(
-                """select finished_at, n_errors from analytics.build_log
-                   where full_refresh and finished_at > %s and n_errors > 0
-                   order by finished_at desc limit 1""",
-                (began,),
-            ).fetchone()
-            finished_since = conn.execute(
-                "select 1 from analytics.build_log where full_refresh and finished_at > %s",
-                (began,),
-            ).fetchone()
-            crashed = None
-            if conn.execute("select to_regclass('analytics.build_failure') is not null").fetchone()[
-                0
-            ]:
+            if status._has(conn, "analytics.build_log"):
+                done = conn.execute(
+                    """select finished_at, coalesce(n_errors, 0),
+                              extract(epoch from finished_at - started_at) / 60.0
+                       from analytics.build_log
+                       where started_at >= %s and finished_at is not null
+                       order by started_at limit 1""",
+                    (since,),
+                ).fetchone()
+                running = status.running_update(conn)
+                usual = status.usual_minutes(conn)
+            if status._has(conn, "analytics.build_failure"):
                 # a failure of this very code (an earlier version's failures don't count)
                 crashed = conn.execute(
                     """select failed_at, message from analytics.build_failure
-                       where version = %s order by failed_at desc limit 1""",
-                    (version,),
+                       where version = %s and failed_at >= %s order by failed_at desc limit 1""",
+                    (version, since),
                 ).fetchone()
-            previous = conn.execute(
-                """select percentile_cont(0.5) within group (order by extract(epoch from finished_at - started_at))
-                   from analytics.build_log where full_refresh and finished_at is not null"""
-            ).fetchone()
+        now = datetime.now(tz=UTC)
+        if last_print is None:
+            typical = (
+                f"; updates usually take {usual[0]:.0f} to {usual[1]:.0f} min" if usual else ""
+            )
+            print(
+                f"watching the first update since the scheduler started at {status.clock(since)}"
+                f"{typical} (Ctrl+C stops only this watching)",
+                flush=True,
+            )
+        if done and not done[1]:
+            print(
+                f"READY: that update finished at {status.clock(done[0])} ({done[2]:.1f} min, 0 errors). "
+                "Updates now run every 15 minutes on their own; nothing else is running.",
+                flush=True,
+            )
+            return 0
+        if done:
+            print(
+                f"FAILED: that update finished at {status.clock(done[0])} with {done[1]} error(s). The "
+                "scheduler keeps running and tries again every 15 minutes. Run make status and "
+                "paste its output to Claude.",
+                flush=True,
+            )
+            return 1
         if crashed and not running:
             print(
-                f"FAILED: the analysis build at {_clock(crashed[0])} stopped with an error "
-                "before it could run (it retries every 15 minutes, failing the same way until "
-                "the code is fixed):",
+                f"FAILED: the update at {status.clock(crashed[0])} stopped with an error before it "
+                "could run (it retries every 15 minutes, failing the same way until the code is "
+                "fixed):",
                 flush=True,
             )
             lines = [ln for ln in crashed[1].splitlines() if ln.strip()]
             print("\n".join("   " + ln for ln in lines[-8:]), flush=True)
             return 1
-        if failed:
-            print(
-                f"FAILED: the full rebuild that finished at {_clock(failed[0])} had {failed[1]} "
-                "error(s). Run make fetch-dump and look at LOG LINES.",
-                flush=True,
+        if running:
+            mins = int((now - running["started_at"]).total_seconds() // 60)
+            progress = (
+                f"update running: {mins} min so far; step in progress: "
+                f"{status.describe_steps(running['steps'])}"
             )
-            return 1
-        now = datetime.now(tz=UTC)
+        else:
+            progress = "the scheduler is starting up (its daily jobs run before the update)"
         if (now - began).total_seconds() > timeout_minutes * 60:
-            print(f"GAVE UP after {timeout_minutes} minutes: still not rebuilt.", flush=True)
+            if running:
+                print(
+                    f"STILL RUNNING after {timeout_minutes} minutes of watching ({progress}). Only "
+                    "the watching stops here: the update carries on on the server. make status "
+                    "shows where it is.",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"NO UPDATE HAS STARTED after {timeout_minutes} minutes of watching. Run make "
+                    "status and paste its output to Claude.",
+                    flush=True,
+                )
             return 1
         if last_print is None or (now - last_print).total_seconds() >= 60:
             last_print = now
-            typical = (
-                f"; a full rebuild usually takes about {round(previous[0] / 60)} min"
-                if previous and previous[0]
-                else ""
-            )
-            if running:
-                mins = int((now - running[0]).total_seconds() // 60)
-                print(
-                    f"rebuilding: started {mins} min ago{typical} (checking every {poll_seconds} s)",
-                    flush=True,
-                )
-            elif finished_since:
-                print("rebuild finished; recording it...", flush=True)
-            else:
-                print(f"waiting for the rebuild to start{typical}", flush=True)
+            print(progress, flush=True)
         time.sleep(poll_seconds)
 
 
