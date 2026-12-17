@@ -64,7 +64,7 @@ Plan, in order of when it bites:
    (`docs/deploy.md`, "Recomputing past days"). Each build logs its steps' times in `analytics.build_step_log`, shown in the
    dump. Summaries over all history (medians, percentiles: `mart_lateness`,
    `mart_prediction_error_ranges`, `mart_stop_route_hourly`) are recomputed at most hourly
-   (`dbt/macros/hourly.sql`). The site reads those precomputed tables and keeps each query's
+   (`dbt/macros/hourly.sql`), and `mart_calibration`, which no page reads, once a day. The site reads those precomputed tables and keeps each query's
    result from build to build (see "How the site stays fast").
 3. **Retention on `rt.vehicle_position` and `rt.prediction_history`** (delete rows older
    than N days after they have been scored and are in the archive) is the lever that keeps

@@ -22,7 +22,17 @@ from eugene_bus_reliability.config import Settings
 LOCAL_TZ = ZoneInfo("America/Los_Angeles")
 
 # the models built with hourly_config() (tests/test_status.py checks this list against dbt/models)
-HOURLY_MODELS = ["mart_calibration", "mart_lateness", "mart_prediction_error_ranges"]
+HOURLY_MODELS = [
+    "mart_calibration",
+    "mart_lateness",
+    "mart_prediction_error_ranges",
+    "mart_stop_route_hourly",
+]
+
+# An update counts as "with hourly tables" by these: the ones that take minutes. The fourth was
+# rebuilt at every update until December 2026 and would put all the updates before then in
+# that group.
+HEAVY_HOURLY = [m for m in HOURLY_MODELS if m != "mart_stop_route_hourly"]
 
 LONG_QUERY_MINUTES = 20  # an update's longest step takes a few minutes
 LATE_MINUTES = 40  # updates start every 15 minutes and take 5 to 15
@@ -60,7 +70,7 @@ def steps_in_progress(conn: psycopg.Connection) -> list[dict]:
     """The dbt steps running right now: name, seconds so far, and the step's usual seconds:
     the median of its runs in the last 3 days (None for a step with no history). An hourly
     model skips three runs in four in about 10 s, so its usual time is that of the runs that
-    recomputed it (over a minute)."""
+    recomputed it (over half a minute)."""
     rows = conn.execute(
         """
         with running as (
@@ -76,7 +86,7 @@ def steps_in_progress(conn: psycopg.Connection) -> list[dict]:
                 join analytics.build_log b using (invocation_id)
                 where s.node = r.node and s.logged_at > now() - interval '3 days'
                   and not coalesce(b.full_refresh, false)
-                  and (s.seconds > 60 or not s.node = any(%(hourly)s)))
+                  and (s.seconds > 30 or not s.node = any(%(hourly)s)))
         from running r where r.node <> '' group by r.node order by 2 desc
         """,
         {"hourly": HOURLY_MODELS},
@@ -173,7 +183,7 @@ def gather(conn: psycopg.Connection) -> dict:
                                                                 where finished_at is not null), '-infinity')
            order by started_at desc limit 1"""
     ).fetchone()
-    params = {"hourly": HOURLY_MODELS}
+    params = {"hourly": HEAVY_HOURLY}
     d["times"] = conn.execute(
         f"""select recent, hourly, count(*), percentile_cont(0.5) within group (order by minutes), max(minutes)
             from ({_UPDATES}) u group by 1, 2""",

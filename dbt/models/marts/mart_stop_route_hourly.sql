@@ -1,7 +1,15 @@
 -- Same, by hour of day and weekday type across all dates: the "when should I get
 -- to my stop" table. p05_delay_s is how early the earliest 5% of buses run; arriving
 -- that many seconds before the scheduled time catches 95% of them.
+--
+-- Recomputed at most hourly (macros/hourly.sql): it reads every scored arrival, took about
+-- a minute and a half of every 15-minute build, and 15 minutes of buses don't move figures
+-- over all dates. The post-hook removes the rows of the table as it was before (rebuilt at
+-- every build, so without refresh_key) the first time this runs over it.
 
+{{ config(post_hook="delete from {{ this }} where refresh_key is null", **hourly_config()) }}
+
+{{ hourly_start() }}
 select
     stop_id, route_id, route_short_name, direction_id, weekday_type, hour_local,
     count(*)                                           as n_events,
@@ -17,3 +25,4 @@ select
 from {{ ref('fct_stop_events') }}
 where status is not null
 group by 1, 2, 3, 4, 5, 6
+{{ hourly_end() }}

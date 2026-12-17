@@ -9,7 +9,9 @@
 -- Horizons run to 60 minutes. That limit is ours: LTD publishes a time for every
 -- remaining stop of a trip in progress, so its horizons reach the length of a trip, but
 -- beyond an hour there are few predictions per horizon and they are timetable-like.
--- Recomputed at most hourly (macros/hourly.sql).
+-- No page reads this table (the pages use mart_prediction_daily, counted per bus arrival); it
+-- is kept for the dump's comparison with the old per-row count. Reading every prediction row
+-- took 3 to 5 minutes of each hour, so it is recomputed once a day (macros/hourly.sql).
 
 {{ config(**hourly_config()) }}
 
@@ -40,4 +42,4 @@ from (
 ) e
 where horizon_min between 0 and 60
 group by grouping sets ((horizon_min), (route_id, horizon_min))
-{{ hourly_end() }}
+{{ hourly_end('23 hours') }}

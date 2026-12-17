@@ -19,7 +19,7 @@ NOW = datetime(2026, 12, 16, 19, 2, tzinfo=UTC)  # 11:02 AM in Eugene
 
 def test_hourly_models_are_the_ones_dbt_builds_hourly():
     models = Path(__file__).resolve().parents[1] / "dbt" / "models"
-    hourly = sorted(p.stem for p in models.rglob("*.sql") if "hourly_config()" in p.read_text())
+    hourly = sorted(p.stem for p in models.rglob("*.sql") if "**hourly_config()" in p.read_text())
     assert hourly == status.HOURLY_MODELS
 
 
