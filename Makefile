@@ -102,7 +102,11 @@ server-dump:      ## on the server (no venv there): the same dump, run inside th
 	  echo; echo "== LOG LINES with ERROR/WARNING/Traceback/denied (last 300 lines of each service)"; \
 	  docker compose --profile web logs --no-color --tail 300 poller scheduler app caddy \
 	    | grep -E "ERROR|WARN|Traceback|denied|FATAL" | grep -vE "Done\. PASS=[0-9]+ WARN=0 ERROR=0" | tail -40; \
-	  echo; docker compose --profile web exec -T app python app/selfcheck.py || echo "!! app self-check exited with an error (details above)"; \
+	  echo; echo "== SELF-CHECK CONDITIONS (page times below are slower while an update runs)"; \
+	  echo "before: $$(docker compose exec -T poller python -m eugene_bus_reliability status | sed -n 3p)"; \
+	  docker compose --profile web exec -T app python app/selfcheck.py > /tmp/ebw-selfcheck.txt 2>&1 || echo "!! app self-check exited with an error (details below)"; \
+	  echo "after:  $$(docker compose exec -T poller python -m eugene_bus_reliability status | sed -n 3p)"; \
+	  echo; cat /tmp/ebw-selfcheck.txt; rm -f /tmp/ebw-selfcheck.txt; \
 	} > dump.txt 2>&1
 	@echo "wrote $(CURDIR)/dump.txt ($$(wc -l < dump.txt) lines)"
 

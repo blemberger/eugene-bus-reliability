@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -196,7 +198,12 @@ def test_an_unfinished_row_alone_is_not_a_running_update(pipeline_db):
 
 
 @pytest.mark.integration
-def test_the_deploy_watcher_ends_with_ready_failed_or_no_update(pipeline_db, capsys, monkeypatch):
+def test_the_deploy_watcher_ends_with_ready_failed_or_no_update(
+    pipeline_db, capsys, monkeypatch, tmp_path
+):
+    # the watcher fingerprints the dbt project, which lives at /app/dbt only inside the containers
+    (tmp_path / "dbt_project.yml").write_text("name: x\n")
+    monkeypatch.setattr(scheduler, "DBT_DIR", tmp_path)
     monkeypatch.setattr(scheduler.time, "sleep", lambda s: None)
     since = datetime.now(tz=UTC) - timedelta(minutes=10)
     with psycopg.connect(pipeline_db.database_url) as conn:
@@ -216,3 +223,45 @@ def test_the_deploy_watcher_ends_with_ready_failed_or_no_update(pipeline_db, cap
         _build(conn, "first", 8, 6.0, errors=2)
     assert scheduler.wait_ready(pipeline_db, since=since) == 1
     assert "with 2 error(s)" in capsys.readouterr().out
+
+
+@pytest.mark.integration
+def test_an_hourly_steps_usual_time_is_that_of_the_runs_that_recomputed_it(pipeline_db):
+    """mart_lateness skips three runs in four in 10 s and recomputes in minutes. Shown against
+    the skips, a normal recompute read as "568 s so far, usually 10 s"."""
+    comment = (
+        '/* {"app": "dbt", "node_id": "model.eugene_bus_reliability.%s"} */ select pg_sleep(3)'
+    )
+    with psycopg.connect(pipeline_db.database_url) as conn:
+        for i, (lateness, stop_events) in enumerate(
+            [(10, 40), (9, 44), (11, 46), (540, 45), (580, 47)]
+        ):
+            _build(
+                conn,
+                f"b{i}",
+                600 - i * 15,
+                6.0,
+                steps=[
+                    ("mart_lateness", lateness, "success"),
+                    ("fct_stop_events", stop_events, "success"),
+                ],
+            )
+        _build(conn, "now", 1, None)
+
+    def run(node):
+        with psycopg.connect(
+            pipeline_db.database_url, application_name="dbt", autocommit=True
+        ) as dbt:
+            dbt.execute(comment % node)
+
+    threads = [
+        threading.Thread(target=run, args=(n,)) for n in ("mart_lateness", "fct_stop_events")
+    ]
+    for t in threads:
+        t.start()
+    time.sleep(1)
+    with psycopg.connect(pipeline_db.database_url) as conn:
+        usual = {s["node"]: s["usual"] for s in status.steps_in_progress(conn)}
+    for t in threads:
+        t.join()
+    assert usual == {"mart_lateness": 560.0, "fct_stop_events": 45.0}

@@ -47,12 +47,16 @@ BUILD_TIMEOUT_S = 3600 * 3
 # timeout below, a container restart): it runs on for hours and blocks the builds after it.
 ORPHAN_GUARD = "-c client_connection_check_interval=10s"
 
+# No helper processes for dbt's queries: on the server's one CPU they share the same time the
+# query would have had, and take it from the site's queries while an update runs.
+ONE_CPU = "-c max_parallel_workers_per_gather=0"
+
 
 def _dbt(args: list[str], timeout: int) -> subprocess.CompletedProcess:
     env = {
         **os.environ,
         "DBT_PROFILES_DIR": str(DBT_DIR),
-        "PGOPTIONS": f"{os.environ.get('PGOPTIONS', '')} {ORPHAN_GUARD}".strip(),
+        "PGOPTIONS": f"{os.environ.get('PGOPTIONS', '')} {ORPHAN_GUARD} {ONE_CPU}".strip(),
     }
     cmd = ["dbt", *args, "--project-dir", str(DBT_DIR), "--no-use-colors"]
     return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)

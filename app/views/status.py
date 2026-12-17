@@ -488,22 +488,29 @@ else:
         "The dashboard shows what the last build computed. New positions don't appear in reliability numbers until the next build (every 15 minutes)."
     )
 
+    # Row counts come from the table statistics (kept current by autovacuum): counting 25 million
+    # rows exactly took this page 19 s, one short of the limit. The days come off the index.
     layer = q("""
-        select 'intermediate.int_scheduled_stop_events' as tbl, count(*) as rows, min(service_date)::text as first_day, max(service_date)::text as last_day from intermediate.int_scheduled_stop_events
-        union all
-        select 'intermediate.int_observed_arrivals', count(*), min(service_date)::text, max(service_date)::text from intermediate.int_observed_arrivals
-        union all
-        select 'marts.fct_stop_events (scored)', count(*) filter (where status is not null), min(service_date)::text, max(service_date)::text from marts.fct_stop_events
-        union all
-        select 'marts.fct_prediction_errors', count(*), min(service_date)::text, max(service_date)::text from marts.fct_prediction_errors
-        union all
-        select 'marts.mart_trend_daily', count(*), min(service_date)::text, max(service_date)::text from marts.mart_trend_daily
+        select t.tbl, greatest(c.reltuples, 0)::bigint as rows, t.first_day, t.last_day
+        from (
+            select 'intermediate.int_scheduled_stop_events' as tbl, min(service_date)::text as first_day, max(service_date)::text as last_day from intermediate.int_scheduled_stop_events
+            union all
+            select 'intermediate.int_observed_arrivals', min(service_date)::text, max(service_date)::text from intermediate.int_observed_arrivals
+            union all
+            select 'marts.fct_stop_events', min(service_date)::text, max(service_date)::text from marts.fct_stop_events
+            union all
+            select 'marts.fct_prediction_errors', min(service_date)::text, max(service_date)::text from marts.fct_prediction_errors
+            union all
+            select 'marts.mart_trend_daily', min(service_date)::text, max(service_date)::text from marts.mart_trend_daily
+        ) t
+        join pg_class c on c.oid = t.tbl::regclass
+        order by t.tbl
     """)
     table(
         layer.rename(
             columns={
                 "tbl": "Table",
-                "rows": "Rows",
+                "rows": "Rows (approx.)",
                 "first_day": "First day",
                 "last_day": "Last day",
             }

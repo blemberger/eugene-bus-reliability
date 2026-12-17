@@ -12,6 +12,7 @@ from datetime import date, datetime
 
 import httpx
 import psycopg
+from psycopg import sql
 
 from eugene_bus_reliability import USER_AGENT
 from eugene_bus_reliability.db import copy_rows
@@ -279,6 +280,11 @@ def load_zip(conn: psycopg.Connection, data: bytes, source_url: str) -> int | No
                 continue
             n = copy_rows(conn, table, ("feed_version_id", *columns), rows_for(zf, filename, fv))
             log.info("%s: %d rows", table, n)
+            # Autovacuum re-gathers a table's statistics only after 50 rows plus a tenth of it
+            # change, which a new version of a small table (routes: 28 rows) never reaches. Its
+            # statistics then describe the versions before, Postgres expects no route to match
+            # the current schedule, and it plans the analysis for one row instead of 74,000.
+            conn.execute(sql.SQL("ANALYZE {}").format(sql.Identifier(*table.split("."))))
 
     log.info("loaded feed_version_id=%s (%s..%s)", fv, start, end)
     return fv

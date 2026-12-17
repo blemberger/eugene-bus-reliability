@@ -10,4 +10,6 @@ eugene_bus_reliability:
       password: "{{ env_var('POSTGRES_PASSWORD') }}"
       dbname: "{{ env_var('POSTGRES_DB') }}"
       schema: analytics
-      threads: 4
+      # The server has one CPU. Four queries at once (each with two helper processes) took no
+      # less time between them and left the site's own queries a sliver of it during updates.
+      threads: 2

@@ -107,6 +107,7 @@ def test_dbt_connections_ask_postgres_to_cancel_queries_whose_dbt_has_died(tmp_p
     monkeypatch.setattr(scheduler.subprocess, "run", fake_run)
     scheduler._dbt(["build"], timeout=5)
     assert seen["cmd"][:2] == ["dbt", "build"] and "--full-refresh" not in seen["cmd"]
-    assert (
-        seen["env"]["PGOPTIONS"] == "-c statement_timeout=0 -c client_connection_check_interval=10s"
+    assert seen["env"]["PGOPTIONS"] == (
+        "-c statement_timeout=0 -c client_connection_check_interval=10s"
+        " -c max_parallel_workers_per_gather=0"
     )

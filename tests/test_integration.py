@@ -127,6 +127,20 @@ def test_static_load_is_idempotent(clean_db, gtfs_zip_bytes):
         assert 300 < dist < 600  # metres
 
 
+def test_loading_a_schedule_gathers_its_statistics(clean_db, gtfs_zip_bytes):
+    """A new version of a small table (routes) never trips autovacuum's threshold, and the
+    analysis was planned from the versions before. The loader gathers statistics itself."""
+    with psycopg.connect(clean_db) as conn:
+        gtfs_static.load_zip(conn, gtfs_zip_bytes, "test://fixture")
+        conn.commit()
+        for table in ("routes", "trips", "stop_times"):
+            known, actual = conn.execute(
+                f"select (select reltuples from pg_class where oid = 'gtfs.{table}'::regclass), "  # noqa: S608
+                f"(select count(*) from gtfs.{table})"
+            ).fetchone()
+            assert actual > 0 and known == actual, table
+
+
 def test_change_only_predictions(clean_db, gtfs_zip_bytes, tmp_path):
     with psycopg.connect(clean_db) as conn:
         gtfs_static.load_zip(conn, gtfs_zip_bytes, "test://fixture")

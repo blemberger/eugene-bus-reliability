@@ -96,7 +96,11 @@ CREATE TABLE rt.prediction_history (
     PRIMARY KEY (trip_id, start_date, stop_sequence, first_seen_at)
 );
 CREATE INDEX prediction_history_start_date_idx ON rt.prediction_history (start_date);
-CREATE INDEX prediction_history_closed_at_idx ON rt.prediction_history USING brin (closed_at);
+-- autosummarize: without it only VACUUM adds new pages to this index, and this table, which
+-- only ever grows, is vacuumed about once a week; until then every query by closed_at reads
+-- all the pages added since (a tenth of the table, 26 s, in December 2026).
+CREATE INDEX prediction_history_closed_at_idx ON rt.prediction_history USING brin (closed_at)
+    WITH (autosummarize = on);
 
 -- Alerts: stored whole as JSON per fetch. Low volume, rarely analyzed, kept for completeness.
 CREATE TABLE rt.alert (

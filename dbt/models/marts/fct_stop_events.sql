@@ -30,12 +30,27 @@
     ]
 ) }}
 
-with sched as (
-    select * from {{ ref('int_scheduled_stop_events') }}
-    where service_date >= (select min(fetched_at at time zone '{{ var("timezone") }}')::date from {{ source('rt', 'fetch') }})
-      and {{ recent_days() }}
+with seen_trips as (
+    select distinct trip_id, service_date from {{ ref('stg_rt__vehicle_positions') }}
+    where trip_id is not null and service_date is not null and {{ recent_days() }}
+      -- a day's reports start the evening before at the earliest (uses the timestamp index)
+      and position_timestamp >= ({{ recent_start() }}::timestamp - interval '1 day') at time zone '{{ var("timezone") }}'
+),
+
+-- The scheduled stop events of the days being built, each marked with whether its trip
+-- reported at all. Materialized, so Postgres does this join on its own, before the others:
+-- seen_trips has no index to look a trip up in, and joined together with the rest Postgres
+-- twice expected one scheduled stop where there were 74,000 (two days) or 2.7 million (every
+-- day) and went through the whole list of trips once per stop: 46 s instead of 10, and the
+-- every-day build of December 2026 that ran 7.5 hours without finishing.
+sched as materialized (
+    select s.*, st.trip_id is not null as trip_had_realtime
+    from {{ ref('int_scheduled_stop_events') }} s
+    left join seen_trips st on st.trip_id = s.trip_id and st.service_date = s.service_date
+    where s.service_date >= (select min(fetched_at at time zone '{{ var("timezone") }}')::date from {{ source('rt', 'fetch') }})
+      and {{ recent_days('s.service_date') }}
       -- today's service date in Eugene; like the poller, the service day rolls over at 3 am
-      and service_date <= ((now() at time zone '{{ var("timezone") }}') - interval '3 hours')::date
+      and s.service_date <= ((now() at time zone '{{ var("timezone") }}') - interval '3 hours')::date
 ),
 
 settled as (
@@ -48,13 +63,6 @@ obs as (
            is_bounded, is_plausible
     from {{ ref('int_observed_arrivals') }}
     where {{ recent_days() }}
-),
-
-seen_trips as (
-    select distinct trip_id, service_date from {{ ref('stg_rt__vehicle_positions') }}
-    where trip_id is not null and service_date is not null and {{ recent_days() }}
-      -- a day's reports start the evening before at the earliest (uses the timestamp index)
-      and position_timestamp >= ({{ recent_start() }}::timestamp - interval '1 day') at time zone '{{ var("timezone") }}'
 ),
 
 routes as (
@@ -81,7 +89,7 @@ joined as (
         extract(hour from s.scheduled_arrival at time zone '{{ var("timezone") }}')::int as hour_local,
         case extract(isodow from s.service_date)
             when 6 then 'saturday' when 7 then 'sunday' else 'weekday' end as weekday_type,
-        st.trip_id is not null as trip_had_realtime,
+        s.trip_had_realtime,
         o.vehicle_id,
         o.observed_arrival,
         o.uncertainty_s,
@@ -95,7 +103,7 @@ joined as (
         coalesce(
             -- was_skipped is null (not false) for a stop the feed made no remark about
             (s.is_first_stop or s.is_timepoint) and f.settled_time is not null
-            and not coalesce(f.was_skipped, false) and st.trip_id is not null
+            and not coalesce(f.was_skipped, false) and s.trip_had_realtime
             and extract(epoch from f.settled_time - s.scheduled_arrival)
                 between -{{ var('plausible_early_seconds') }} and {{ var('plausible_late_seconds') }},
             false
@@ -106,7 +114,6 @@ joined as (
         s.scheduled_arrival as sched_time
     from sched s
     join routes r on r.route_id = s.route_id and r.feed_version_id = s.feed_version_id
-    left join seen_trips st on st.trip_id = s.trip_id and st.service_date = s.service_date
     left join obs o on o.trip_id = s.trip_id and o.service_date = s.service_date and o.stop_sequence = s.stop_sequence
     left join settled f on f.trip_id = s.trip_id and f.service_date = s.service_date and f.stop_sequence = s.stop_sequence
     left join doubtful d on d.route_id = s.route_id and d.stop_id = s.stop_id

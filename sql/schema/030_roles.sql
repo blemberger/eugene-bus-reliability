@@ -12,6 +12,8 @@ BEGIN
 END $$;
 ALTER ROLE ltd_reader SET statement_timeout = '20s';
 ALTER ROLE ltd_reader SET default_transaction_read_only = on;
+-- The server has one CPU: helper processes for a query only add contenders for it.
+ALTER ROLE ltd_reader SET max_parallel_workers_per_gather = 0;
 GRANT USAGE ON SCHEMA gtfs, rt TO ltd_reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA gtfs, rt TO ltd_reader;
 ALTER DEFAULT PRIVILEGES IN SCHEMA gtfs, rt GRANT SELECT ON TABLES TO ltd_reader;

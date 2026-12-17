@@ -57,8 +57,10 @@ def _has(conn: psycopg.Connection, table: str) -> bool:
 
 
 def steps_in_progress(conn: psycopg.Connection) -> list[dict]:
-    """The dbt steps running right now: name, seconds so far, and the step's usual seconds
-    (median over the ordinary updates of the last 3 days; None for a step with no history)."""
+    """The dbt steps running right now: name, seconds so far, and the step's usual seconds:
+    the median of its runs in the last 3 days (None for a step with no history). An hourly
+    model skips three runs in four in about 10 s, so its usual time is that of the runs that
+    recomputed it (over a minute)."""
     rows = conn.execute(
         """
         with running as (
@@ -73,9 +75,11 @@ def steps_in_progress(conn: psycopg.Connection) -> list[dict]:
                 from analytics.build_step_log s
                 join analytics.build_log b using (invocation_id)
                 where s.node = r.node and s.logged_at > now() - interval '3 days'
-                  and not coalesce(b.full_refresh, false))
+                  and not coalesce(b.full_refresh, false)
+                  and (s.seconds > 60 or not s.node = any(%(hourly)s)))
         from running r where r.node <> '' group by r.node order by 2 desc
-        """
+        """,
+        {"hourly": HOURLY_MODELS},
     ).fetchall()
     return [{"node": n, "seconds": float(s), "usual": u} for n, s, u in rows]
 
