@@ -4,7 +4,7 @@
 -- after the moment it refers to, is taken as the feed's settled time. This is
 -- independent of the position-based derivation and is used to check it.
 
--- Built incrementally (macros/incremental.sql): each build recomputes the latest two service days.
+-- Built incrementally (macros/incremental.sql): each build recomputes the service days that are not final.
 
 {{ config(
     materialized='incremental',

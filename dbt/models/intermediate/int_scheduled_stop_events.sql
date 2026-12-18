@@ -7,7 +7,7 @@
 -- int_stop_times_filled (interpolated). This is the spine every realtime
 -- observation is matched to.
 
--- Built incrementally (macros/incremental.sql): each build recomputes the latest two service days.
+-- Built incrementally (macros/incremental.sql): each build recomputes the service days that are not final.
 
 {{ config(
     materialized='incremental',

@@ -6,7 +6,7 @@
 -- departure), so
 -- only stops it scores count, and both measures use the same time.
 
--- Built incrementally (macros/incremental.sql): each build recomputes the latest two service days.
+-- Built incrementally (macros/incremental.sql): each build recomputes the service days that are not final.
 
 {{ config(
     materialized='incremental',

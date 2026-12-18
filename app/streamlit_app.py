@@ -23,7 +23,8 @@ st.set_page_config(
 
 # The site's look (static/site.css) and the two things it does in the browser (static/site.js:
 # following links between its pages without loading the site again, and the countdown to LTD's
-# next update).
+# next update). On the server the page already carries the styles (seo_index.py); sent from
+# here alone they arrived a moment after the first elements were drawn.
 st.html(STATIC / "site.css")
 st.html(f"<script>{(STATIC / 'site.js').read_text()}</script>", unsafe_allow_javascript=True)
 

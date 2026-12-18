@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -265,3 +266,45 @@ def test_an_hourly_steps_usual_time_is_that_of_the_runs_that_recomputed_it(pipel
     for t in threads:
         t.join()
     assert usual == {"mart_lateness": 560.0, "fct_stop_events": 45.0}
+
+
+def _update(conn, started_utc, errors=0, finished=True, full=False):
+    conn.execute(
+        """insert into analytics.build_log (started_at, finished_at, invocation_id, n_errors, full_refresh)
+           values (%s::timestamptz, case when %s then %s::timestamptz + interval '6 minutes' end,
+                   %s, %s, %s)""",
+        (started_utc, finished, started_utc, started_utc, errors if finished else None, full),
+    )
+
+
+def test_a_day_is_final_once_an_update_without_errors_has_run_three_hours_after_it_ended(
+    pipeline_db,
+):
+    """A service day ends at 3 am Eugene time. final_before is the service day that was current
+    3 hours before the last clean update started; the days before it are not recomputed."""
+    assert scheduler.final_before(pipeline_db) is None  # no update yet: the latest two days
+    with psycopg.connect(pipeline_db.database_url) as conn:
+        _update(conn, "2026-12-18 13:50+00")  # 5:50 am: December 17 ended under 3 hours ago
+    assert scheduler.final_before(pipeline_db) == "2026-12-17"
+    with psycopg.connect(pipeline_db.database_url) as conn:
+        _update(conn, "2026-12-18 14:05+00")  # 6:05 am: this update recomputes December 17
+    assert scheduler.final_before(pipeline_db) == "2026-12-18"  # and the next one leaves it
+    with psycopg.connect(pipeline_db.database_url) as conn:
+        conn.execute("truncate analytics.build_log")
+        _update(conn, "2026-12-18 05:30+00")  # 9:30 pm on the 17th: the last clean update
+        _update(conn, "2026-12-18 14:05+00", errors=2)  # 6:05 am: failed
+        _update(conn, "2026-12-18 14:20+00", finished=False)  # 6:20 am: cut off or running
+        _update(conn, "2026-12-18 14:35+00", full=True)  # a rebuild by hand
+    assert scheduler.final_before(pipeline_db) == "2026-12-17"  # still recomputed
+    with psycopg.connect(pipeline_db.database_url) as conn:
+        conn.execute("truncate analytics.build_log")
+        _update(conn, "2026-07-10 12:50+00")  # 5:50 am in summer time
+    assert scheduler.final_before(pipeline_db) == "2026-07-09"
+    with psycopg.connect(pipeline_db.database_url) as conn:
+        _update(conn, "2026-07-10 13:05+00")  # 6:05 am in summer time
+    assert scheduler.final_before(pipeline_db) == "2026-07-10"
+
+
+def test_final_before_is_unknown_when_the_log_cannot_be_read(pipeline_db):
+    nowhere = replace(pipeline_db, database_url="postgresql://nobody@127.0.0.1:1/none")
+    assert scheduler.final_before(nowhere) is None

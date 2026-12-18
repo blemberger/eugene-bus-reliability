@@ -66,6 +66,7 @@ def test_a_changed_model_never_makes_the_update_recompute_past_days(tmp_path, mo
         return subprocess.CompletedProcess(args, 0, stdout="Done.", stderr="")
 
     monkeypatch.setattr(scheduler, "_dbt", fake_dbt)
+    monkeypatch.setattr(scheduler, "final_before", lambda settings: None)
     assert scheduler.run_dbt_build(None)
     (tmp_path / "models" / "a.sql").write_text("select 2")
     (tmp_path / "dbt_project.yml").write_text("name: y\n")
@@ -83,6 +84,7 @@ def test_an_update_that_hangs_is_recorded_and_the_scheduler_carries_on(tmp_path,
         raise subprocess.TimeoutExpired(args, timeout)
 
     monkeypatch.setattr(scheduler, "_dbt", hanging_dbt)
+    monkeypatch.setattr(scheduler, "final_before", lambda settings: None)
     monkeypatch.setattr(
         scheduler,
         "record_failure",
@@ -111,3 +113,19 @@ def test_dbt_connections_ask_postgres_to_cancel_queries_whose_dbt_has_died(tmp_p
         "-c statement_timeout=0 -c client_connection_check_interval=10s"
         " -c max_parallel_workers_per_gather=0"
     )
+
+
+def test_the_update_tells_dbt_which_days_are_final(tmp_path, monkeypatch):
+    make_project(tmp_path)
+    _built(tmp_path)
+    monkeypatch.setattr(scheduler, "DBT_DIR", tmp_path)
+    calls = []
+
+    def fake_dbt(args, timeout):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, stdout="Done.", stderr="")
+
+    monkeypatch.setattr(scheduler, "_dbt", fake_dbt)
+    monkeypatch.setattr(scheduler, "final_before", lambda settings: "2026-12-18")
+    assert scheduler.run_dbt_build(None)
+    assert calls == [["build", "--vars", '{"final_before": "2026-12-18"}']]

@@ -17,7 +17,7 @@
 -- 'gps'); everywhere else it is our GPS time ('gps'), except at stops where our GPS time is
 -- doubtful as a rule (int_doubtful_stops), which are not scored.
 
--- Built incrementally (macros/incremental.sql): each build recomputes the latest two service days.
+-- Built incrementally (macros/incremental.sql): each build recomputes the service days that are not final.
 
 {{ config(
     materialized='incremental',

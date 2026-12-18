@@ -80,8 +80,8 @@ make deploy
 It checks that the laptop matches GitHub, then on the server: pulls the code, applies any
 new migrations, rebuilds and restarts what changed, and reloads Caddy. The database and
 the raw archive are untouched. Model changes take effect at the next 15-minute update, or
-immediately with `make server-dbt-build` run on the server. Every update recomputes the last
-two service days and nothing older. `make deploy` then watches the first update on the new
+immediately with `make server-dbt-build` run on the server. Every update recomputes today's
+service day, and yesterday's until about 6 am, and nothing older. `make deploy` then watches the first update on the new
 code, naming the step in progress once a minute, and ends with `READY` or with a line saying
 what happened instead. Ctrl+C stops only the watching, never the update.
 

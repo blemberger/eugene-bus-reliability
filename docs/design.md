@@ -59,8 +59,9 @@ Plan, in order of when it bites:
    realtime layer; the schedule reloads from LTD; the analysis layer is recomputed.
 2. **The analysis is built incrementally.** The heavy models (positions along the route,
    observed arrivals, stop events, prediction errors and the daily marts) recompute only the
-   latest two service days each build and keep the rest (`dbt/macros/incremental.sql`), so a
-   build's cost stays flat as history grows. Past days are never recomputed automatically
+   service days that are not final (today's, and yesterday's until an update has run 3 hours
+   after it ended) and keep the rest (`dbt/macros/incremental.sql`); the positions step walks
+   only the trips with a report since the last build. A build's cost stays flat as history grows. Past days are never recomputed automatically
    (`docs/deploy.md`, "Recomputing past days"). Each build logs its steps' times in `analytics.build_step_log`, shown in the
    dump. Summaries over all history (medians, percentiles: `mart_lateness`,
    `mart_prediction_error_ranges`, `mart_stop_route_hourly`) are recomputed at most hourly

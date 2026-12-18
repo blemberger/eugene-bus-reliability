@@ -1,7 +1,7 @@
 -- Observed and scheduled headways: the time since the previous bus of the same
 -- route and direction at the same stop. Used for frequent routes, where riders
 -- don't consult a timetable and "on time" is the wrong measure; evenness is.
--- Built incrementally (macros/incremental.sql): each build recomputes the latest two service days.
+-- Built incrementally (macros/incremental.sql): each build recomputes the service days that are not final.
 
 {{ config(materialized='incremental', incremental_strategy='delete+insert', unique_key='service_date') }}
 

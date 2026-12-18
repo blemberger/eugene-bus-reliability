@@ -16,7 +16,7 @@
 -- longer changes; int_feed_settled_times captures that as a second, independent
 -- observation and fct_stop_events carries both so they can be compared.
 
--- Built incrementally (macros/incremental.sql): each build recomputes the latest two service days.
+-- Built incrementally (macros/incremental.sql): each build recomputes the service days that are not final.
 
 {{ config(
     materialized='incremental',

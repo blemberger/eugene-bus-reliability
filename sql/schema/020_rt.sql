@@ -53,6 +53,8 @@ CREATE TABLE rt.vehicle_position (
 );
 CREATE INDEX vehicle_position_trip_idx ON rt.vehicle_position (trip_id, start_date, position_timestamp);
 CREATE INDEX vehicle_position_ts_idx   ON rt.vehicle_position (position_timestamp);
+-- the analysis picks the latest service days by start_date (dbt/macros/incremental.sql)
+CREATE INDEX vehicle_position_start_date_idx ON rt.vehicle_position (start_date);
 
 -- One row per trip per fetch: trip-level fields of the TripUpdate.
 CREATE TABLE rt.trip_update (

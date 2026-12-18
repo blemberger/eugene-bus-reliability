@@ -15,6 +15,9 @@ vars:
   late_seconds: 300
   # The first build of a new database (macros/incremental.sql) computes this many days of history.
   lookback_days: 120
+  # Service days before this one are final and not recomputed (macros/incremental.sql). The
+  # scheduler passes the real date at each update; this default changes nothing.
+  final_before: "2000-01-01"
   # Routes whose scheduled headway is at most this are judged on headway adherence, not on-time.
   frequent_headway_seconds: 1200
   # Plausibility window. An observed arrival more than this early or late against the

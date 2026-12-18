@@ -4,7 +4,11 @@ crawler or a link preview reads, and what a visitor sees until the app has start
 
 What is set here:
 - the site's title, description and icon;
-- a loading shell: the site's header and empty cards, shown the moment the HTML arrives;
+- the site's look (static/site.css) in the page itself, so that everything Streamlit draws is
+  styled from its first frame (sent by the app alone, the styles arrived a moment after the
+  first elements, which showed in Streamlit's default look until then);
+- a loading shell: the site's header and the outline of a page, shown the moment the HTML
+  arrives and kept on top until the app has drawn the real header and the page's title;
 - early downloads of the code the pages need (the chart code, the largest file of the site at
   about 1.3 MB compressed, then the map and table code), which Streamlit would fetch only
   when a page first draws a chart, a map or a table.
@@ -63,55 +67,91 @@ MENU = [
     ("/accuracy", "Predictions"),
     ("/methods", "Data &amp; methods"),
 ]
-# The page frame of static/site.css (header, column width, card), so nothing moves when the
-# app takes over. Sizes in px: Streamlit sets the page's base font size (17 px,
-# .streamlit/config.toml) only once it runs, so the rem sizes there are written out here.
+# The page frame of static/site.css (header, column width, card) at the sizes the app draws it
+# (measured on the running site at each window width), so nothing moves when the shell is taken
+# away. Sizes in px: Streamlit sets the page's base font size (17 px, .streamlit/config.toml)
+# only once it runs. Under 768 px Streamlit folds the menu into a button left of the name.
 SHELL_CSS = """
 body{margin:0}
-#ebw-shell{font-family:'Source Sans','Source Sans Pro',system-ui,sans-serif;color:#1b2533;
-background:#f3f5f7;min-height:100vh}
+#ebw-shell{position:fixed;inset:0;z-index:1000000;overflow:hidden;transition:opacity .15s;
+font-family:'Source Sans','Source Sans Pro',system-ui,sans-serif;color:#1b2533;background:#f3f5f7}
 #ebw-shell header{height:71px;box-sizing:border-box;background:#fff;border-bottom:1px solid #d6dbe1}
 #ebw-shell header div{max-width:1218px;height:100%;margin:0 auto;padding:0 51px;display:flex;
-align-items:center;overflow:hidden;white-space:nowrap}
-#ebw-shell header svg{height:36px;width:auto;flex:none;margin-right:34px}
-#ebw-shell nav a{font-size:18px;font-weight:500;color:#1b2533;text-decoration:none;
-padding:5px 13px;margin-right:4px}
-#ebw-shell main{max-width:1218px;margin:0 auto;padding:24px 51px}
-#ebw-shell p{font-size:17px;color:#4a5565;margin:0 0 14px}
+align-items:center;overflow:hidden;white-space:nowrap;position:relative}
+#ebw-shell header svg{height:36px;width:auto;flex:none;margin-right:41px}
+#ebw-shell nav a{display:inline-block;font-size:18px;font-weight:500;color:#1b2533;
+text-decoration:none;padding:9px 13px;margin-right:4px;border-radius:8px}
+#ebw-shell nav a.on{color:#1f5f9e;font-weight:650;background:#e6eaf0}
+#ebw-shell main{max-width:1218px;margin:0 auto;padding:46px 51px 0}
+#ebw-shell p{font-size:17px;color:#4a5565;margin:0 0 20px}
 #ebw-shell p a{color:#1f5f9e}
 #ebw-shell .c{background:#fff;border:1px solid #e1e5ea;border-radius:12px;margin-bottom:17px;
 padding:20px 23px;box-sizing:border-box}
 #ebw-shell .b{height:100%;border-radius:10px;background:linear-gradient(90deg,#eef1f4 25%,#f7f8fa 50%,
 #eef1f4 75%);background-size:200% 100%;animation:ebw-shell 1.4s linear infinite}
+#ebw-shell .t.b{height:38px;width:min(520px,80%);margin:0 0 14px;
+background-image:linear-gradient(90deg,#e4e8ed 25%,#eef1f4 50%,#e4e8ed 75%)}
 @keyframes ebw-shell{0%{background-position:200% 0}100%{background-position:-200% 0}}
-@media (max-width:760px){#ebw-shell nav{display:none}}
-@media (max-width:640px){#ebw-shell main{padding:20px 10px}#ebw-shell header div{padding:0 16px}}
-@media (prefers-reduced-motion:reduce){#ebw-shell .b{animation:none}}
+@media (max-width:767px){#ebw-shell nav{display:none}#ebw-shell header div{padding-left:125px}
+#ebw-shell header div:before{content:'';position:absolute;left:43px;top:13px;width:42px;height:42px;
+border:1px solid #d5dae0;border-radius:8px;background:linear-gradient(#1b2533,#1b2533) center 14px/20px 2px
+no-repeat,linear-gradient(#1b2533,#1b2533) center 20px/20px 2px no-repeat,
+linear-gradient(#1b2533,#1b2533) center 26px/20px 2px no-repeat}}
+@media (max-width:640px){#ebw-shell header{height:65px}#ebw-shell header div{padding:0 10px 0 94px}
+#ebw-shell header div:before{left:19px;top:10px}#ebw-shell header svg{height:29px}
+#ebw-shell main{padding:36px 10px 0}}
+@media (prefers-reduced-motion:reduce){#ebw-shell{transition:none}#ebw-shell .b{animation:none}}
 """
+# The shell is taken away when the app has drawn the real header (its menu, or the menu button
+# on a narrow window) and the page's title; at once if Streamlit shows an error or a dialog; and
+# after 12 s whatever has happened, so that it can never hide a page that did come up. The menu
+# item of the page being loaded is marked, as the app marks it.
+SHELL_JS = (
+    "(function(){var s=document.getElementById('ebw-shell');if(!s)return;"
+    "var here=location.pathname.replace(/\\/+$/,'')||'/';"
+    "s.querySelectorAll('nav a').forEach(function(a){"
+    "if(a.getAttribute('href')===here)a.className='on'});"
+    "var t0=Date.now(),t1=0,gone=false;"
+    "function q(x){return document.querySelector(x)}"
+    "function drop(){if(gone)return;gone=true;seen.disconnect();clearInterval(timer);"
+    "s.style.opacity='0';setTimeout(function(){s.remove()},170)}"
+    "function check(){if(gone)return;var now=Date.now(),title=q('.stApp h1');"
+    "if(title&&!t1)t1=now;"
+    'var menu=q(\'[data-testid="stTopNavLink"],[data-testid="stExpandSidebarButton"]\');'
+    "if((title&&(menu||now-t1>1500))||now-t0>12000"
+    '||q(\'[data-testid="stException"],[role="dialog"]\'))'
+    "requestAnimationFrame(function(){requestAnimationFrame(drop)})}"
+    "var seen=new MutationObserver(check);"
+    "seen.observe(document.documentElement,{childList:true,subtree:true});"
+    "var timer=setInterval(check,250)})();"
+)
 NOSCRIPT = (
-    f"<noscript><h1>{escape(TITLE)}</h1><p>{escape(DESCRIPTION)}</p>"
+    "<noscript><style>#ebw-shell{display:none}</style>"
+    f"<h1>{escape(TITLE)}</h1><p>{escape(DESCRIPTION)}</p>"
     "<p>This site needs JavaScript. Plain report pages for every route and stop: "
     '<a href="/reports/">/reports/</a></p></noscript>'
 )
 
 
 def shell() -> str:
-    """Shown the moment the HTML arrives, until Streamlit draws the page over it (React
-    replaces whatever is inside the root element): the site's header and the outline of a page.
-    Without it the window is blank for the seconds Streamlit takes to start, which speed tests
-    report as "no first contentful paint"."""
+    """The site's header and the outline of a page, shown the moment the HTML arrives. It lies
+    on top of the app's root element, not inside it: React empties the root when it starts,
+    well before Streamlit has anything to draw, and the window went blank in between."""
     wordmark = (APP_STATIC / "wordmark.svg").read_text().strip()
     menu = "".join(f'<a href="{href}">{label}</a>' for href, label in MENU)
     cards = "".join(
         f'<div class="c" style="height:{h}px"><div class="b"></div></div>' for h in (420, 300)
     )
+    # The site's styles go in the body, after the root element: Streamlit adds its own styles
+    # to the end of the head as it runs, and of two rules of equal weight the later one wins.
+    css = (APP_STATIC / "site.css").read_text()
     return (
-        f'<div id="root"><style>{SHELL_CSS}</style><div id="ebw-shell">'
+        f'<div id="root"></div><style>{css}</style><style>{SHELL_CSS}</style><div id="ebw-shell">'
         f"<header><div>{wordmark}<nav>{menu}</nav></div></header>"
-        "<main><p>Loading the latest data&hellip; "
+        '<main><div class="t b"></div><p>Loading the latest data&hellip; '
         # a plain link a crawler can follow to the report pages (static_site.py)
         '<a href="/reports/">Every route and stop on one page</a></p>'
-        f"{cards}</main></div></div>"
+        f"{cards}</main></div><script>{SHELL_JS}</script>"
     )
 
 
@@ -188,10 +228,15 @@ def preload_script(static: Path, html: str) -> str:
 def main() -> None:
     static = Path(streamlit.__file__).parent / "static"
     index = static / "index.html"
-    html = index.read_text()
-    if MARK in html:
-        print(f"{index}: already set")
+    # Streamlit's own page is kept beside it, so that running this again (a newer version of
+    # this script on a computer that has run an older one) starts from the original
+    original = static / "index.streamlit.html"
+    if MARK not in index.read_text():
+        shutil.copyfile(index, original)
+    elif not original.exists():
+        print(f"{index}: already set by an earlier version; reinstall streamlit to set it again")
         return
+    html = original.read_text()
     # the site's icon at an address of its own, for the HTML below and for search engines
     shutil.copyfile(APP_STATIC / "favicon.svg", static / "favicon.svg")
     html = html.replace('<link rel="shortcut icon" href="./favicon.png" />', ICON)
@@ -201,8 +246,23 @@ def main() -> None:
         "<noscript>You need to enable JavaScript to run this app.</noscript>", NOSCRIPT
     )
     html = html.replace('<div id="root"></div>', shell())
+    # a newer Streamlit whose page is laid out differently must not go out half set
+    missing = [
+        what
+        for what, text in (
+            ("title", MARK),
+            ("loading shell", 'id="ebw-shell"'),
+            ("styles", "</div><style>/* Eugene Bus Watch"),
+        )
+        if text not in html
+    ]
+    if missing:
+        raise SystemExit(
+            f"{index}: could not set {', '.join(missing)}: Streamlit's page has changed "
+            "(app/seo_index.py replaces fixed pieces of it)"
+        )
     index.write_text(html)
-    print(f"{index}: title, description, icon, loading shell and early downloads set")
+    print(f"{index}: title, description, icon, styles, loading shell and early downloads set")
 
 
 if __name__ == "__main__":

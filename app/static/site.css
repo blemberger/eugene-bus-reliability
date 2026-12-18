@@ -1,4 +1,6 @@
-/* Eugene Bus Watch: the site's look, loaded once by streamlit_app.py.
+/* Eugene Bus Watch: the site's look. It is written into the page Streamlit serves
+   (seo_index.py), so that it applies from the first frame, and sent once more by
+   streamlit_app.py for a run without that step (make app).
 
    Streamlit has no setting for most of this, so the rules select the data-testid names
    Streamlit puts on its elements (checked against Streamlit 1.64) and the st-key-... classes

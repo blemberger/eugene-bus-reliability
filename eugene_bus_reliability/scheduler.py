@@ -4,7 +4,8 @@ Runs forever in its own container (docker compose service `scheduler`):
   * every 15 min — `dbt build` (observed arrivals, marts, tests), then
                    `dbt source freshness` (logs a warning if collection has stalled);
                    DBT_BUILD_EVERY_MINUTES changes the interval. Most models recompute only
-                   the latest two service days (dbt/macros/incremental.sql). The scheduler
+                   the service days that are not final (dbt/macros/incremental.sql;
+                   final_before below). The scheduler
                    never recomputes past days on its own: on 80 days of history that is hours
                    of work, and a deploy once started it without anyone asking
   * after a build, at most every 6 h — the plain report pages for search engines
@@ -108,13 +109,40 @@ def record_failure(settings: Settings, full: bool, version: str, message: str) -
         log.exception("could not record the failed build")
 
 
+def final_before(settings: Settings) -> str | None:
+    """The first service day that is not final yet, as YYYY-MM-DD (dbt/macros/incremental.sql
+    recomputes from that day on): the service day that was current 3 hours before the last
+    update without errors started. A service day runs to 3 am Eugene time, so that is the date
+    6 hours before that update's start. None when no update has finished without errors, or
+    the log can't be read: the build then recomputes the latest two service days."""
+    try:
+        with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
+            row = conn.execute(
+                "select ((max(started_at) at time zone 'America/Los_Angeles') "
+                "        - interval '6 hours')::date "
+                "from analytics.build_log "
+                "where finished_at is not null and n_errors = 0 "
+                "  and not coalesce(full_refresh, false)"
+            ).fetchone()
+    except psycopg.Error:
+        return None
+    return row[0].isoformat() if row and row[0] else None
+
+
 def run_dbt_build(settings: Settings) -> bool:
     """One update: `dbt build`. Never `--full-refresh`: past days are not recomputed here
     (on a new database the tables don't exist yet, so a plain build computes every day)."""
     version = analysis_code_version()
-    log.info("dbt build starting")
+    args = ["build"]
+    final = final_before(settings)
+    if final:
+        args += ["--vars", json.dumps({"final_before": final})]
+    log.info(
+        "dbt build starting (%s)",
+        f"days before {final} are final" if final else "recomputing the latest two service days",
+    )
     try:
-        result = _dbt(["build"], timeout=BUILD_TIMEOUT_S)
+        result = _dbt(args, timeout=BUILD_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         minutes = BUILD_TIMEOUT_S // 60
         log.error(

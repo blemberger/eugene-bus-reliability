@@ -8,7 +8,7 @@
 -- prediction, not an observation. So the geometric method is the reference for
 -- every stop, and the feed is the cross-check at timepoints. Both sets of
 -- columns are kept here so that claim stays checkable as data accumulates.
--- Built incrementally (macros/incremental.sql): each build recomputes the latest two service days.
+-- Built incrementally (macros/incremental.sql): each build recomputes the service days that are not final.
 
 {{ config(materialized='incremental', incremental_strategy='delete+insert', unique_key='service_date') }}
 
