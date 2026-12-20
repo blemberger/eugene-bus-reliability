@@ -10,6 +10,8 @@ Runs forever in its own container (docker compose service `scheduler`):
                    of work, and a deploy once started it without anyone asking
   * after a build, at most every 6 h — the plain report pages for search engines
                    (static_site.py), written to STATIC_SITE_DIR for Caddy to serve
+  * after a build — remove a minute's worth of detail older than the days kept in full
+                   (retention.py)
   * every day    — reload the static schedule if LTD published a new one,
                    and move stale predictions from rt.prediction_current to history
 A loop that checks the clock is all this workload needs; the jobs are plain
@@ -29,7 +31,7 @@ from pathlib import Path
 
 import psycopg
 
-from eugene_bus_reliability import gtfs_static, static_site, status
+from eugene_bus_reliability import gtfs_static, retention, static_site, status
 from eugene_bus_reliability.config import Settings
 
 log = logging.getLogger(__name__)
@@ -337,6 +339,10 @@ def main(settings: Settings, daily_hour_utc: int = 10) -> None:
                         static_site.build(settings.database_url)
                     except Exception:
                         log.exception("writing the plain report pages failed")
+                try:
+                    retention.run(settings)
+                except Exception:
+                    log.exception("removing old detail failed")
         except Exception:
             log.exception("scheduled job failed")
         time.sleep(30)

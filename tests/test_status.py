@@ -22,6 +22,8 @@ def test_hourly_models_are_the_ones_dbt_builds_hourly():
     models = Path(__file__).resolve().parents[1] / "dbt" / "models"
     hourly = sorted(p.stem for p in models.rglob("*.sql") if "**hourly_config()" in p.read_text())
     assert hourly == status.HOURLY_MODELS
+    daily = sorted(p.stem for p in models.rglob("*.sql") if "monthly_due()" in p.read_text())
+    assert daily == status.DAILY_MODELS
 
 
 def _state(**over) -> dict:

@@ -101,6 +101,10 @@ and `make server-drop-before` (which relied on that job) are switched off. Recom
 needs a command that works through it a few service days at a time, the size of query every
 update already runs; it has not been written yet.
 
+Days older than the 45 kept in full (`docs/design.md`, "Data growth and retention") can't be
+recomputed from the database at all: their predictions and positions are in the raw archive
+only, and their prediction errors are kept as monthly counts.
+
 ## 5. Checking on it
 
 - **Laptop:** `make status` shows where things stand on one screen: when the last update

@@ -339,6 +339,13 @@ def main() -> None:
             f"views/accuracy.py with stop {ex['stop_id']}",
             params={"stop": ex["stop_id"]},
         )
+        # all data for one stop reads the monthly counts instead of the arrivals
+        run_page(
+            "views/accuracy.py",
+            f"views/accuracy.py with stop {ex['stop_id']}, all data",
+            params={"stop": ex["stop_id"]},
+            state={"f_period": "all"},
+        )
         run_page(
             "views/map.py",
             f"views/map.py with stop {ex['stop_id']}",

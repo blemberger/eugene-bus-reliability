@@ -64,13 +64,20 @@ Plan, in order of when it bites:
    only the trips with a report since the last build. A build's cost stays flat as history grows. Past days are never recomputed automatically
    (`docs/deploy.md`, "Recomputing past days"). Each build logs its steps' times in `analytics.build_step_log`, shown in the
    dump. Summaries over all history (medians, percentiles: `mart_lateness`,
-   `mart_prediction_error_ranges`, `mart_stop_route_hourly`) are recomputed at most hourly
-   (`dbt/macros/hourly.sql`), and `mart_calibration`, which no page reads, once a day. The site reads those precomputed tables and keeps each query's
+   `mart_stop_route_hourly`) are recomputed at most hourly (`dbt/macros/hourly.sql`); the
+   monthly counts, `mart_prediction_error_ranges` computed from them, and `mart_calibration`,
+   which no page reads, once a day. The site reads those precomputed tables and keeps each query's
    result from build to build (see "How the site stays fast").
-3. **Retention on `rt.vehicle_position` and `rt.prediction_history`** (delete rows older
-   than N days after they have been scored and are in the archive) is the lever that keeps
-   the database small. Not enabled yet; it becomes necessary at a few months of data on a
-   40 GB server.
+3. **Detail is kept in full for the latest 45 days** (`eugene_bus_reliability/retention.py`).
+   Six tables hold one row per prediction, position or message and were 17 of the database's
+   22 GB in December 2026. Older days of the three copies of raw messages
+   (`rt.prediction_history`, `rt.vehicle_position`, `rt.trip_update`) and of
+   `int_positions_along_shape` are removed: the archive has the messages. Older days of
+   `fct_prediction_errors` and `fct_countdown_samples` are removed once their month is kept
+   as counts (`mart_prediction_error_monthly`, `mart_countdown_monthly`,
+   `dbt/macros/monthly.sql`), which is what the site's all-data figures read. The scheduler
+   removes a minute's worth after each update and `make status` says how much is left.
+   `make replay` loads every day's messages again; retention then removes the old ones again.
 4. **The scored dataset (`fct_stop_events`) is the product** and is kept indefinitely;
    at ~37k rows/day it is a few GB a year, and it is what a future public data release would
    export.

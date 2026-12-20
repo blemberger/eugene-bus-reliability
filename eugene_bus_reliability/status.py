@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 
+from eugene_bus_reliability import retention
 from eugene_bus_reliability.config import Settings
 
 LOCAL_TZ = ZoneInfo("America/Los_Angeles")
@@ -33,6 +34,9 @@ HOURLY_MODELS = [
 # rebuilt at every update until December 2026 and would put all the updates before then in
 # that group.
 HEAVY_HOURLY = [m for m in HOURLY_MODELS if m != "mart_stop_route_hourly"]
+
+# recounted once a day (dbt/macros/monthly.sql), minutes each; skipped in a second otherwise
+DAILY_MODELS = ["mart_countdown_monthly", "mart_prediction_error_monthly"]
 
 LONG_QUERY_MINUTES = 20  # an update's longest step takes a few minutes
 LATE_MINUTES = 40  # updates start every 15 minutes and take 5 to 15
@@ -89,7 +93,7 @@ def steps_in_progress(conn: psycopg.Connection) -> list[dict]:
                   and (s.seconds > 30 or not s.node = any(%(hourly)s)))
         from running r where r.node <> '' group by r.node order by 2 desc
         """,
-        {"hourly": HOURLY_MODELS},
+        {"hourly": HOURLY_MODELS + DAILY_MODELS},
     ).fetchall()
     return [{"node": n, "seconds": float(s), "usual": u} for n, s, u in rows]
 
@@ -183,7 +187,7 @@ def gather(conn: psycopg.Connection) -> dict:
                                                                 where finished_at is not null), '-infinity')
            order by started_at desc limit 1"""
     ).fetchone()
-    params = {"hourly": HEAVY_HOURLY}
+    params = {"hourly": HEAVY_HOURLY + DAILY_MODELS}
     d["times"] = conn.execute(
         f"""select recent, hourly, count(*), percentile_cont(0.5) within group (order by minutes), max(minutes)
             from ({_UPDATES}) u group by 1, 2""",
@@ -201,7 +205,58 @@ def gather(conn: psycopg.Connection) -> dict:
             where a.recent order by a.hourly, a.typical desc""",
         params,
     ).fetchall()
+    d["detail"] = old_detail(conn)
     return d
+
+
+def old_detail(conn: psycopg.Connection) -> dict | None:
+    """Where the removal of old detail stands (retention.py); None before its first round."""
+    if not _has(conn, "analytics.retention_log"):
+        return None
+    today = conn.execute(f"select {retention.SERVICE_TODAY}").fetchone()[0]
+    return {
+        "waiting": retention.waiting(conn, today),
+        "removed_24h": conn.execute(
+            "select count(*) from analytics.retention_log where done_at > now() - interval '24 hours'"
+        ).fetchone()[0],
+        "disagree": conn.execute(
+            """select table_name, to_char(month, 'FMMonth YYYY'), n_detail, n_kept
+               from analytics.retention_month where n_detail <> n_kept order by 1, month"""
+        ).fetchall(),
+        "rewritten": conn.execute(
+            """select count(*), coalesce(sum(bytes_before - bytes_after), 0)
+               from analytics.retention_compact where finished_at is not null"""
+        ).fetchone(),
+        "to_rewrite": conn.execute(
+            """select count(distinct l.table_name) from analytics.retention_log l
+               where not exists (select 1 from analytics.retention_compact c
+                                 where c.table_name = l.table_name and c.finished_at is not null)"""
+        ).fetchone()[0],
+    }
+
+
+def describe_detail(x: dict) -> str:
+    keep = f"at least the latest {retention.KEEP_DAYS} days are kept in full"
+    if x["disagree"]:
+        t, month, n_detail, n_kept = x["disagree"][0]
+        return (
+            f"NOT REMOVING from {t}: its monthly counts for {month} hold {n_kept:,} and the "
+            f"detail {n_detail:,}. Nothing is lost; paste this output to Claude."
+        )
+    days = sum(x["waiting"].values())
+    if days:
+        text = (
+            f"{keep}; {days} older table-days still to remove, a minute's worth after each "
+            f"update ({x['removed_24h']} removed in the last 24 hours)."
+        )
+    else:
+        text = f"{keep}; nothing older is left to remove."
+    n, freed = x["rewritten"]
+    if x["to_rewrite"] and not days:
+        text += f" Disk space of {x['to_rewrite']} tables comes back between 1 and 4 am."
+    elif n and not x["to_rewrite"]:
+        text += f" {freed / 1024**3:.1f} GB went back to the disk."
+    return text
 
 
 def _ago(now: datetime, ts: datetime) -> str:
@@ -266,6 +321,8 @@ def render(d: dict) -> str:
         )
     else:
         out.append("BUS DATA:     none collected yet.")
+    if d.get("detail"):
+        out.append(f"OLD DETAIL:   {describe_detail(d['detail'])}")
 
     times = {
         (recent, hourly): (n, typical, longest)

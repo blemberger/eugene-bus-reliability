@@ -113,6 +113,26 @@ models:
     columns:
       - name: service_date
         tests: [unique, not_null]
+  - name: mart_prediction_error_monthly
+    description: Prediction errors counted per month in 5-second steps, by route, time of day, stop type and horizon band; kept for every month while the row-per-prediction table keeps only the latest weeks
+    tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [month, route_id, day_part, is_timepoint, horizon_band, error_bucket_s]
+    columns:
+      - name: n
+        tests: [not_null]
+
+  - name: mart_countdown_monthly
+    description: How close the sign's countdown was, counted per month by stop, route, day of the week, hour and minutes ahead; kept for every month while the row-per-arrival table keeps only the latest weeks
+    tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [month, stop_id, route_id, weekday_type, isodow, hour_local, ahead_min]
+    columns:
+      - name: n
+        tests: [not_null]
+
   - name: mart_prediction_error_ranges
     description: Percentiles of past prediction error by route, time of day, stop type and horizon band (the honest countdown).
     columns:

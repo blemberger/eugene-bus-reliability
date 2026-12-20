@@ -33,6 +33,7 @@ from common import (
     loading,
     not_enough,
     page_filters,
+    period_key,
     prediction_scope_rows,
     q,
     range_fields,
@@ -126,6 +127,7 @@ filter_buttons()
 
 # ---- how far ahead: one choice for the time-of-day chart and both tables, its buttons shown
 # above each, so changing any of them changes all three
+# the monthly counts keep these four (dbt/models/marts/mart_countdown_monthly.sql)
 AHEAD_CHOICES = {"2 min": 2, "5 min": 5, "10 min": 10, "15 min": 15}
 
 
@@ -146,11 +148,32 @@ def ahead_choice(key: str) -> int:
 
 
 # ---- by time of day ---------------------------------------------------------------------
+def has_monthly_counts() -> bool:
+    """False until the first update after the monthly counts were introduced has built them."""
+    return bool(q("select to_regclass('marts.mart_countdown_monthly') is not null as ok")["ok"][0])
+
+
 @section
 def by_hour_chart(scope: Scope, start: date, wt: str | None, ahead: int) -> None:
     with loading("pred_tod", 450):
         clause, params = day_sql(wt)
-        if scope.stop_id:
+        if scope.stop_id and period_key(start) == "all" and has_monthly_counts():
+            # one stop over all data: from the monthly counts (the arrivals themselves are
+            # kept for the latest weeks only)
+            where, wparams = scope.where()
+            if wt and wt.startswith("dow:"):
+                clause, params = "and isodow = %s", (int(wt[4:]),)
+            tod = q(
+                f"""
+                select hour_local, sum(n)::bigint as n, sum(n_within_2min)::bigint as within1,
+                       sum(n_within_3min)::bigint as within2, sum(n_within_5min)::bigint as within3
+                from marts.mart_countdown_monthly
+                where ahead_min = %s {where} {clause}
+                group by 1 order by 1
+                """,
+                (ahead, *wparams, *params),
+            )
+        elif scope.stop_id:
             # one stop: from the arrivals themselves (the daily table has no stops)
             where, wparams = scope.where()
             tod = q(
