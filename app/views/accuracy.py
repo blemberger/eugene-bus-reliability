@@ -52,7 +52,7 @@ from common import (
 from eugene_bus_reliability.signed import SIGNED_COUNT_SUMS, signed_percentile
 
 require_db()
-title_slot = st.empty()  # names the route and/or stop chosen just below it
+title_slot = st.container()  # names the route and/or stop chosen just below it
 st.caption(
     "LTD's real-time arrival predictions (what apps like Transit show), against when the bus "
     "actually came."
@@ -67,6 +67,10 @@ if scope.route_id or scope.stop_id:
     st.set_page_config(
         page_title=f"How accurate are LTD's predictions{scope.suffix(long=True)}? · Eugene Bus Watch"
     )
+# The links sit in a container that is always there, with or without links in it: Streamlit
+# matches what a redraw sends to what is on the page by position, so an element that comes and
+# goes would make every card below it take the next one's place while the page redraws.
+with st.container():
     if scope.route_id:
         st.page_link(
             "views/route.py",
@@ -431,7 +435,7 @@ STOPS_MIN = 20
 
 @section
 def by_route_table(scope: Scope, start: date, wt: str | None, ahead: int) -> None:
-    with loading("pred_routes", 420):
+    with loading("pred_routes", 80 if scope.stop_id else 520):
         if scope.stop_id:
             by_route = off_by(
                 "route_id", "and stop_id = %s", (scope.stop_id,), False, ahead, start, wt

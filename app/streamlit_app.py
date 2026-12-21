@@ -79,6 +79,7 @@ if os.environ.get("DATABASE_URL"):
         page_changed,
         start_page_run,
         start_query_refresher,
+        warm_up,
     )
 
     start_query_refresher()
@@ -92,6 +93,9 @@ if os.environ.get("DATABASE_URL"):
         )
     )
     feed_banner()
+    # before the page, so that it is the same element on every page: after it, it took the
+    # place of the next page's first container for as long as that page was loading
+    warm_up()
     # the page view is counted with how long the page took to draw: its own script and the
     # sections that load beside it (common.section)
     run = start_page_run()

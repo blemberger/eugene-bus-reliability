@@ -46,13 +46,18 @@ HEAD = (
 ICON = '<link rel="icon" type="image/svg+xml" href="/favicon.svg" />'
 
 # Streamlit's front end comes in pieces, each fetched the first time a page needs it.
-# - SOON: what every report page needs: the chart code and the controls. Fetched once the
-#   page's title is on screen. Earlier, the download (1.6 MB) shares the connection with the
-#   files the title itself needs and holds it back by most of a second; later (Streamlit asks
-#   only when the first chart is about to be drawn), the chart waits for it.
+# - NOW: the controls and links at the top of every page: small (about 160 KB together), and
+#   run, not only fetched, as soon as the app itself has started. Asked for only when the first
+#   one is about to be drawn, Streamlit puts a grey bar in its place until it next has time to
+#   draw, and on a page full of charts that is most of a second later.
+# - SOON: the chart code and the number tiles (1.9 MB). Fetched once the page's title is on
+#   screen. Earlier, the download shares the connection with the files the title itself needs
+#   and holds it back by most of a second; later (Streamlit asks only when the first chart is
+#   about to be drawn), the chart waits for it.
 # - LATER: what the pages opened next need (the live map, the tables on a stop's and a
 #   route's page), fetched a few seconds after, when the first page has been drawn.
-SOON = ["PlotlyChart", "ButtonGroup", "Selectbox", "Metric", "PageLink"]
+NOW = ["Html", "ButtonGroup", "Selectbox", "PageLink"]
+SOON = ["PlotlyChart", "Metric"]
 LATER = ["DeckGlJsonChart", "DataFrame", "TextInput", "Expander", "Button"]
 LATER_FONTS = ["MaterialSymbols-Rounded"]  # the icons on the live map's controls
 LATER_AFTER_MS = 4000
@@ -103,9 +108,10 @@ linear-gradient(#1b2533,#1b2533) center 26px/20px 2px no-repeat}}
 @media (prefers-reduced-motion:reduce){#ebw-shell{transition:none}#ebw-shell .b{animation:none}}
 """
 # The shell is taken away when the app has drawn the real header (its menu, or the menu button
-# on a narrow window) and the page's title; at once if Streamlit shows an error or a dialog; and
-# after 12 s whatever has happened, so that it can never hide a page that did come up. The menu
-# item of the page being loaded is marked, as the app marks it.
+# on a narrow window), the page's title and the controls on the first screen (1.5 s after the
+# title at the latest); at once if Streamlit shows an error or a dialog; and after 12 s whatever
+# has happened, so that it can never hide a page that did come up. The menu item of the page
+# being loaded is marked, as the app marks it.
 SHELL_JS = (
     "(function(){var s=document.getElementById('ebw-shell');if(!s)return;"
     "var here=location.pathname.replace(/\\/+$/,'')||'/';"
@@ -113,12 +119,19 @@ SHELL_JS = (
     "if(a.getAttribute('href')===here)a.className='on'});"
     "var t0=Date.now(),t1=0,gone=false;"
     "function q(x){return document.querySelector(x)}"
+    # Streamlit's own thin grey bars, on the first screen and not in a part that has its
+    # placeholder (static/site.css keeps those out of sight): a control or a link whose code
+    # is still being fetched. They change size when it arrives.
+    "function bars(){var a=document.querySelectorAll('[data-testid=\"stSkeleton\"]');"
+    "for(var i=0;i<a.length;i++){if(a[i].closest('[class*=\"st-key-body_\"]'))continue;"
+    "var r=a[i].getBoundingClientRect();if(r.height>0&&r.top<innerHeight)return true}"
+    "return false}"
     "function drop(){if(gone)return;gone=true;seen.disconnect();clearInterval(timer);"
     "s.style.opacity='0';setTimeout(function(){s.remove()},170)}"
     "function check(){if(gone)return;var now=Date.now(),title=q('.stApp h1');"
     "if(title&&!t1)t1=now;"
     'var menu=q(\'[data-testid="stTopNavLink"],[data-testid="stExpandSidebarButton"]\');'
-    "if((title&&(menu||now-t1>1500))||now-t0>12000"
+    "if((title&&((menu&&!bars())||now-t1>1500))||now-t0>12000"
     '||q(\'[data-testid="stException"],[role="dialog"]\'))'
     "requestAnimationFrame(function(){requestAnimationFrame(drop)})}"
     "var seen=new MutationObserver(check);"
@@ -182,7 +195,8 @@ def with_imports(js_dir: Path, start: Path, skip: set[str]) -> list[str]:
 
 
 def preload_script(static: Path, html: str) -> str:
-    """A script for the page's head that fetches the SOON and LATER files (above)."""
+    """Scripts for the page's head that run the NOW files and fetch the SOON and LATER files
+    (above)."""
     js_dir = static / "static" / "js"
     already = set(re.findall(r'href="\./static/js/([^"]+)"', html))
 
@@ -194,6 +208,7 @@ def preload_script(static: Path, html: str) -> str:
                 out += [f for f in with_imports(js_dir, start, skip) if f not in out]
         return out
 
+    now = [c.name for c in (chunk(js_dir, name) for name in NOW) if c is not None]
     soon = files(SOON, already)
     later = files(LATER, already | set(soon))
     fonts = [
@@ -201,12 +216,24 @@ def preload_script(static: Path, html: str) -> str:
         for name in LATER_FONTS
         for f in sorted((static / "static" / "media").glob(f"{name}.*.woff2"))[:1]
     ]
-    if not soon and not later and not fonts:
+    if not now and not soon and not later and not fonts:
         return ""
+    # NOW runs when the app has put its first element in the page. A script of its own: a
+    # browser too old for import() stops reading it there, and the one below still works.
+    run_now = (
+        "\n    <script>(function(){var done=false,seen=new MutationObserver(go);"
+        "function go(){if(done||!document.querySelector('#root>*'))return;done=true;"
+        f"seen.disconnect();{json.dumps(now)}.forEach(function(f){{"
+        "import('./static/js/'+f).catch(function(){})})}"
+        "seen.observe(document.documentElement,{childList:true,subtree:true});"
+        "})();</script>"
+        if now
+        else ""
+    )
     # SOON starts when the page's title has been drawn (or 6 s after the page loaded, should
     # there be none); LATER a few seconds after that, and not for a visitor who has asked their
     # browser to save data.
-    return (
+    return run_now + (
         "\n    <script>(function(){"
         "function get(fs,font){fs.forEach(function(f){var l=document.createElement('link');"
         "l.crossOrigin='';if(font){l.rel='preload';l.as='font';l.type='font/woff2';"

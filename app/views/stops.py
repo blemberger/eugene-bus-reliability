@@ -30,6 +30,7 @@ from common import (
     fmt_date,
     fmt_delay,
     headline_card,
+    is_mobile,
     lateness,
     link_table,
     live,
@@ -93,7 +94,7 @@ def stops_map_card(start: date, wt: str | None) -> None:
             help="Each dot is a stop, coloured by how late its typical bus is against the "
             f"timetable. {PERIOD}; stops with at least 20 arrivals.",
         )
-        with loading("stops_map", 460):
+        with loading("stops_map", 555 if is_mobile() else 503):
             per = lateness(start, wt, "stop")
             if per.empty:
                 st.caption(not_enough(start, wt))
@@ -145,15 +146,15 @@ def stops_map_card(start: date, wt: str | None) -> None:
                 selection_mode="single-object",
                 key="stop_overview_map",
             )
-        st.caption(
-            "Typical bus: "
-            + " · ".join(
-                f"<span style='color:{c}'>●</span> {label.replace('typically ', '')}"
-                for _, _, c, label in LATENESS_BANDS
+            st.caption(
+                "Typical bus: "
+                + " · ".join(
+                    f"<span style='color:{c}'>●</span> {label.replace('typically ', '')}"
+                    for _, _, c, label in LATENESS_BANDS
+                )
+                + ". Click a stop to open it.",
+                unsafe_allow_html=True,
             )
-            + ". Click a stop to open it.",
-            unsafe_allow_html=True,
-        )
         objs = (picked_map.selection.objects or {}).get("stops") if picked_map is not None else None
         clicked = objs[0]["stop_id"] if objs else None
         # only a new click counts (the map keeps its last selection when it is drawn again)
@@ -266,7 +267,7 @@ def each_route_card(stop_id: str, name: str, start: date, wt: str | None) -> Non
             f"Each route at {name}{days_suffix()}",
             help=f"{PERIOD}. Click a column heading to sort.",
         )
-        with loading("stop_routes", 220):
+        with loading("stop_routes", 80):
             tbl = routes_here(stop_id, start, wt)
             if tbl.empty:
                 st.info("No scored arrivals at this stop in the selected period yet.")
@@ -320,19 +321,19 @@ def departures_card(stop_id: str, name: str, start: date, wt: str | None) -> Non
             f"departure shows once it has been measured on {MIN_DEPARTURE_DAYS} days; hover a row "
             f"for how many. {PERIOD}.",
         )
-        tbl = routes_here(stop_id, start, wt)
-        if tbl.empty:
-            st.caption(not_enough(start, wt))
-            return
-        pairs = list(zip(tbl["route"], tbl["direction_id"], strict=False))
-        labels = dict(zip(pairs, tbl["label"], strict=False))
-        usual_key = st.selectbox(
-            "Route",
-            pairs,
-            format_func=lambda k: labels.get(k, str(k[0])),
-            key=f"usual_route_{stop_id}",
-        )
-        with loading("stop_departures", 360):
+        with loading("stop_departures", 610):
+            tbl = routes_here(stop_id, start, wt)
+            if tbl.empty:
+                st.caption(not_enough(start, wt))
+                return
+            pairs = list(zip(tbl["route"], tbl["direction_id"], strict=False))
+            labels = dict(zip(pairs, tbl["label"], strict=False))
+            usual_key = st.selectbox(
+                "Route",
+                pairs,
+                format_func=lambda k: labels.get(k, str(k[0])),
+                key=f"usual_route_{stop_id}",
+            )
             wt_clause, wt_params = day_sql(wt)
             usual = q(
                 f"""
@@ -452,7 +453,9 @@ def every_stop_page() -> None:
     title_slot.title("How reliable is my stop?")
     with card("stops_find"):
         st.subheader("Find your stop")
-        stop_finder()
+        # the twelve busy stops: two rows of tiles, or one under the other on a phone
+        with loading("stops_find", 812 if is_mobile() else 300):
+            stop_finder()
     every_stop_card(start, wt, PERIOD)
     filter_buttons()
     stops_map_card(start, wt)

@@ -756,6 +756,47 @@ def main(settings: Settings, raw: bool = False) -> None:
         """,
         )
 
+        section(
+            "RECENT-DAYS READ of the countdown table (three steps of every update start with it)"
+        )
+        print(
+            "correlation: 1 = the table's rows lie in date order on disk, 0 = scattered. Below it,\n"
+            "the read as the update writes it (first day from a sub-query), then with that day\n"
+            "written out. 'Seq Scan' = the whole table is read; 'Index' = only the newest days."
+        )
+        show(
+            cur,
+            """
+            select schemaname || '.' || tablename as table_name, n_distinct as days,
+                   round(correlation::numeric, 3) as correlation
+            from pg_stats
+            where attname = 'service_date'
+              and tablename in ('fct_countdown_samples', 'fct_prediction_errors', 'fct_stop_events')
+            order by 1
+        """,
+        )
+        recent = (
+            "(select greatest(coalesce(max(service_date), date '2000-01-01') - 1, "
+            "date '2000-01-01') from marts.mart_prediction_daily)"
+        )
+        try:
+            cur.execute(f"select {recent}")
+            first_day = cur.fetchone()[0]
+            for label, start in (
+                ("as written", recent),
+                ("day written out", f"date '{first_day}'"),
+            ):
+                cur.execute(
+                    "explain (analyze, buffers, timing off) select count(*) "
+                    f"from marts.fct_countdown_samples where in_comparison and service_date >= {start}"
+                )
+                print(f"-- {label}:")
+                for (line,) in cur.fetchall():
+                    print(line)
+        except Exception as exc:  # noqa: BLE001
+            print(f"!! {str(exc).strip().splitlines()[0][:200]}")
+            conn.rollback()
+
         section("DISK: database growth per day, and the biggest tables")
         show(
             cur,
@@ -1083,20 +1124,26 @@ def main(settings: Settings, raw: bool = False) -> None:
         show(
             cur,
             """
-            with site as (
+            -- over the days whose detail is kept whole (retention.py removes older days from
+            -- fct_countdown_samples; the daily table keeps them)
+            with kept as (select min(service_date) + 1 as d from marts.fct_countdown_samples),
+            site as (
                 select ahead_min, sum(n) n, sum(n_within_1min) n_within_1min,
                        sum(sum_abs_s)::float8 / sum(n) mean_abs_s
-                from marts.mart_prediction_daily group by 1
+                from marts.mart_prediction_daily
+                where service_date >= (select d from kept) group by 1
             ),
             direct as (
                 select null::int ahead_min, count(*) n,
                        count(*) filter (where abs(schedule_error_s) <= 60) n_within_1min,
                        avg(abs(schedule_error_s)) mean_abs_s
-                from marts.fct_countdown_samples where in_comparison and ahead_min = 15
+                from marts.fct_countdown_samples
+                where in_comparison and ahead_min = 15 and service_date >= (select d from kept)
                 union all
                 select ahead_min, count(*), count(*) filter (where abs(error_s) <= 60),
                        avg(abs(error_s))
-                from marts.fct_countdown_samples where in_comparison group by 1
+                from marts.fct_countdown_samples
+                where in_comparison and service_date >= (select d from kept) group by 1
             )
             select coalesce(d.ahead_min::text, 'timetable') countdown_at,
                    round(s.mean_abs_s) site_avg_off_s, round(d.mean_abs_s) direct_avg_off_s,

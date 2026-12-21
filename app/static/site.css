@@ -46,6 +46,31 @@ header [data-testid='stToolbar'] > div {
 [class*='st-key-live_'] [data-stale='true'] { opacity: 1 !important; transition: none !important; }
 /* the placeholder that holds a chart's or table's place on the first draw (common.loading) */
 [data-testid='stSkeletonElement'] { border-radius: 10px; }
+/* common.warm_up(): one of each control above the page, so its code is fetched while the
+   first page loads. Never shown. */
+[data-testid='stLayoutWrapper']:has(> .st-key-warm_up) { display: none; }
+.st-key-warm_up { display: none !important; }
+/* A part that is loading (common.loading): its placeholder (wait_ while the block runs, rest_
+   after) and its content (body_) share one place, so the part is as tall as the taller of the
+   two, never the two together. */
+[class*='st-key-hold_'] { display: grid !important; grid-template-columns: minmax(0, 1fr); gap: 0 !important; }
+[class*='st-key-hold_'] > * { grid-area: 1 / 1; }
+/* The grey shows after a moment (most parts are drawn sooner). The part keeps the time, so
+   the placeholder that takes over when the block ends doesn't start waiting again. */
+@property --ebw-late { syntax: '<number>'; inherits: true; initial-value: 0; }
+@keyframes ebw-late { from { --ebw-late: 0; } to { --ebw-late: 1; } }
+[class*='st-key-hold_'] { animation: ebw-late 0.2s ease 0.3s both; }
+[class*='st-key-wait_'], [class*='st-key-rest_'] { opacity: var(--ebw-late, 1); }
+/* While the block runs, the content is out of sight as far as it has come: the part shows
+   the placeholder, then all of itself. (Opacity too: a control's label sets its own
+   visibility.) */
+[class*='st-key-hold_']:has(> * > [class*='st-key-wait_']) > * > [class*='st-key-body_'] { visibility: hidden; opacity: 0; pointer-events: none; }
+/* After the block the placeholder is out of the layout, unless Streamlit is still fetching the
+   code that draws something in the content and shows a thin bar of its own (stSkeleton) for
+   it: then the placeholder stays and the content waits out of sight. */
+[class*='st-key-rest_'] { display: none !important; }
+[class*='st-key-hold_']:has(> * > [class*='st-key-body_'] [data-testid='stSkeleton']) > * > [class*='st-key-rest_'] { display: flex !important; }
+[class*='st-key-hold_']:has(> * > [class*='st-key-rest_']) > * > [class*='st-key-body_']:has([data-testid='stSkeleton']) { visibility: hidden; opacity: 0; pointer-events: none; }
 
 /* ---- type --------------------------------------------------------------------------- */
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import functools
 import math
 import os
@@ -490,15 +491,32 @@ class PageRun:
         return int(1000 * ((self.t_end or time.monotonic()) - self.t0))
 
 
+# Set by a section once it has put its frame and its placeholder on the page (loading()).
+_PLACED: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    "_PLACED", default=None
+)
+# How long the page's script waits for that before it starts the next section. Placing takes
+# a few milliseconds; a section that is still queued behind the others when the time is up
+# simply arrives when it arrives, as before.
+PLACE_WAIT_S = 0.05
+
+
 def _section(func, run_every: str | None = None):
     """func as a fragment that loads beside the others on a page's first draw, counted in the
-    PageRun it was started in."""
+    PageRun it was started in. The page's script goes on to the next part once this one has
+    its frame and placeholder on the page (or after PLACE_WAIT_S): the sections start a few
+    milliseconds apart, and without the wait a card further down could arrive first, sit
+    where this one belongs for a few frames and then be pushed down by it."""
 
     @functools.wraps(func)
-    def body(*args, _run: PageRun | None = None, **kwargs):
+    def body(*args, _run: PageRun | None = None, _placed: threading.Event | None = None, **kwargs):
+        token = _PLACED.set(_placed)
         try:
             func(*args, **kwargs)
         finally:
+            _PLACED.reset(token)
+            if _placed is not None:
+                _placed.set()
             if _run is not None:
                 _run.closed()  # (again when it redraws alone later: the run is long over)
 
@@ -509,7 +527,10 @@ def _section(func, run_every: str | None = None):
         run = st.session_state.get("_page_run")
         if run is not None:
             run.opened()
-        return fragment(*args, _run=run, **kwargs)
+        placed = threading.Event()
+        out = fragment(*args, _run=run, _placed=placed, **kwargs)
+        placed.wait(PLACE_WAIT_S)
+        return out
 
     return start
 
@@ -536,20 +557,57 @@ def page_changed(page_key: tuple) -> None:
         st.session_state["_drawn"] = set()
 
 
+def warm_up() -> None:
+    """One of each kind of control the site uses, out of sight above every page (the
+    st-key-warm_up rule in static/site.css). The first time a kind of control is drawn after
+    the site has loaded, Streamlit fetches the code for it and puts a grey bar of another
+    height in its place meanwhile. Drawn here while the first page loads, none is new when a
+    later page needs it. Called by streamlit_app.py before the page."""
+    with st.container(key="warm_up"):
+        st.pills("-", ["-"], key="_warm_pills", label_visibility="collapsed")
+        st.selectbox("-", ["-"], key="_warm_select", label_visibility="collapsed")
+        st.text_input("-", key="_warm_text", label_visibility="collapsed")
+        st.button("-", key="_warm_button")
+        st.page_link("views/overview.py", label="-")
+        st.expander("-")
+
+
+@contextlib.contextmanager
 def loading(key: str, height: int):
     """`with loading("stop_chart", 400): ...fetch and draw...` Says that a chart or table is on
-    its way. The first time it is drawn on a page, a grey placeholder of about its height
-    holds its place while the block runs (shown only if that takes more than a moment), so the
-    visitor sees something is coming and the page doesn't jump when it arrives. When it is
-    drawn again (another period, another route), what it showed stays, dimmed, until the new
-    content replaces it (the [data-stale] rule in static/site.css). key: unique on the page."""
+    its way. The first time it is drawn on a page, a grey placeholder of its height stands
+    in its place from the first moment until all of it is ready, so the visitor sees
+    something is coming and the page doesn't jump when it arrives. When it is drawn again
+    (another period, another route), what it showed stays, dimmed, until the new content
+    replaces it (the [data-stale] rule in static/site.css). key: unique on the page; height:
+    that of the finished content, as near as can be said beforehand. Whatever the block
+    fetches, it fetches inside: a query before it would leave nothing holding the place.
+
+    The placeholder and the content share one place (the hold_ rules in static/site.css), so
+    the part is as tall as the taller of the two and never the two together. When the block
+    ends, the placeholder stays in the page under another name (rest_), out of the layout:
+    the first time a kind of element is drawn after the site has loaded (a chart, a number
+    tile, a table), Streamlit fetches the code for it and shows a thin grey bar of its own
+    meanwhile, and without the placeholder the part shrank to that bar and grew back. The
+    styles bring it back for exactly that moment. Both are in the same slots on every draw,
+    because Streamlit matches a redraw to what is on the page by position."""
     drawn = st.session_state.setdefault("_drawn", set())
-    if key not in drawn:
-        drawn.add(key)
-        return st.skeleton(height=height)
-    # the same slot the placeholder took, so the content keeps its position from draw to draw
-    st.empty()
-    return contextlib.nullcontext()
+    first = key not in drawn
+    with st.container(key=f"hold_{key}"):
+        slot = st.empty()
+        if first:
+            slot.container(key=f"wait_{key}").skeleton(height=height)
+        placed = _PLACED.get()
+        if placed is not None:
+            placed.set()  # the page's script may start the next section (_section)
+        try:
+            with st.container(key=f"body_{key}"):
+                yield
+            drawn.add(key)
+        finally:
+            if first:
+                with contextlib.suppress(Exception):
+                    slot.container(key=f"rest_{key}").skeleton(height=height)
 
 
 # Every live view shows the data "as of" the newest message (data_now), not the wall clock,
@@ -1904,7 +1962,7 @@ def every_route_card(start: date, wt: str | None, period: str, key: str) -> None
             help=f"{period[0].upper() + period[1:]}, every stop. Click a column heading to "
             "sort, again to reverse.",
         )
-        with loading(key, 560):
+        with loading(key, 545):
             rank = route_rank(start, wt)
             if not rank.empty:
                 route_table(rank, start, key=key)
@@ -2652,7 +2710,7 @@ def every_stop_card(
             help=f"{period}, stops with at least 20 measured arrivals, busiest first. Click a "
             "column heading to sort, again to reverse.",
         )
-        with loading(key, 520):
+        with loading(key, 580 if limit else 520):  # with limit, a link under the table
             per = lateness(start, wt, "stop")
             if per.empty:
                 if lateness(start, None, "overall").empty:
@@ -2696,8 +2754,8 @@ def every_stop_card(
                 # no sort chosen: the rows stay busiest first, as given
                 default_sort=None,
             )
-        if limit:
-            st.page_link("views/stops.py", label="See all stops →")
+            if limit:
+                st.page_link("views/stops.py", label="See all stops →")
 
 
 # ------------------------------------------------- one route and/or one stop per chart ----
@@ -2977,6 +3035,21 @@ def scoped_lateness(
     return (tot.iloc[0] if len(tot) and int(tot["n"].iloc[0]) else None), hourly
 
 
+# The height of these three cards' content (title, choices, chart), for the placeholder that
+# holds its place; scope_room() adds the choices a card offers.
+TIMES_OF_DAY_HEIGHT = 458
+TREND_HEIGHT = 398
+PREDICTIONS_HEIGHT = 575
+
+
+def scope_room(fixed_route, fixed_stop) -> int:
+    """The height scope_picker() takes: the route buttons unless the route is fixed (every
+    route's buttons fill three rows on a phone, one stop's routes one row), the stop list
+    unless the stop is."""
+    buttons = 0 if fixed_route else (146 if is_mobile() and not fixed_stop else 61)
+    return buttons + (0 if fixed_stop else 91)
+
+
 @section
 def times_of_day_card(
     key: str,
@@ -2993,33 +3066,40 @@ def times_of_day_card(
     """'Lateness by time of day …': the typical bus and the 8-in-10 band by the hour it
     was scheduled, for one choice of route and stop (scope_picker), named in the title. With
     headline, the four headline numbers for that choice above the chart (the Overview)."""
-    with card(key):
-        title = st.empty()
+    with (
+        card(key),
+        loading(
+            key,
+            TIMES_OF_DAY_HEIGHT
+            + (headline_height() + 18 if headline else 0)
+            + scope_room(fixed_route, fixed_stop),
+        ),
+    ):
+        title = st.container()
         scope = scope_picker(key, fixed_route, fixed_stop, direction, in_address)
         title.subheader(
             lateness_title(scope),
             help=LATENESS_CHART_NOTE + f" {period[0].upper() + period[1:]}{help_extra}.",
         )
-        with loading(key, 400 + (HEADLINE_HEIGHT if headline else 0)):
-            tot, hourly = scoped_lateness(start, wt, scope, direction)
-            if headline:
-                if tot is None and not (scope.route_id or scope.stop_id):
-                    # nothing at all: the analysis is being rebuilt after an update
-                    if lateness(start, None, "overall").empty:
-                        recomputing_note()
-                        return
-                with st.container(key=f"headline_{key}"):
-                    headline_metrics(
-                        tot,
-                        today_lateness(route_id=scope.route_id, stop_id=scope.stop_id),
-                        start,
-                        " vs timetable",
-                    )
-            fig = hourly_lines_chart([{"label": scope.label(), "df": hourly, "color": BRAND}])
-            if fig is None:
-                st.caption(not_enough(start, wt))
-            else:
-                show_chart(fig)
+        tot, hourly = scoped_lateness(start, wt, scope, direction)
+        if headline:
+            if tot is None and not (scope.route_id or scope.stop_id):
+                # nothing at all: the analysis is being rebuilt after an update
+                if lateness(start, None, "overall").empty:
+                    recomputing_note()
+                    return
+            with st.container(key=f"headline_{key}"):
+                headline_metrics(
+                    tot,
+                    today_lateness(route_id=scope.route_id, stop_id=scope.stop_id),
+                    start,
+                    " vs timetable",
+                )
+        fig = hourly_lines_chart([{"label": scope.label(), "df": hourly, "color": BRAND}])
+        if fig is None:
+            st.caption(not_enough(start, wt))
+        else:
+            show_chart(fig)
 
 
 @section
@@ -3031,19 +3111,18 @@ def trend_card(
     help_extra: str = "",
 ) -> None:
     """'Lateness over time …': the typical bus over time for one choice of route and stop."""
-    with card(key):
-        title = st.empty()
+    with card(key), loading(key, TREND_HEIGHT + scope_room(fixed_route, fixed_stop)):
+        title = st.container()
         scope = scope_picker(key, fixed_route, fixed_stop, direction)
         title.subheader(
             f"Lateness over time{scope.suffix()}{days_suffix()}",
             help=TREND_HELP + help_extra,
         )
-        with loading(key, 340):
-            trend_chart(
-                {"route_id": scope.route_id, "direction_id": direction, "stop_id": scope.stop_id},
-                current_days(),
-                current_start(),
-            )
+        trend_chart(
+            {"route_id": scope.route_id, "direction_id": direction, "stop_id": scope.stop_id},
+            current_days(),
+            current_start(),
+        )
 
 
 def prediction_scope_rows(
@@ -3092,8 +3171,8 @@ def predictions_card(
 ) -> None:
     """'Prediction accuracy …' for one choice of route and stop: the prediction by
     how many minutes away it said, and the printed timetable on the same arrivals."""
-    with card(key):
-        title = st.empty()
+    with card(key), loading(key, PREDICTIONS_HEIGHT + scope_room(fixed_route, fixed_stop)):
+        title = st.container()
         scope = scope_picker(key, fixed_route, fixed_stop, direction)
         title.subheader(
             f"Prediction accuracy{scope.suffix()}{days_suffix()}",
@@ -3113,23 +3192,22 @@ def predictions_card(
             " el.scrollIntoView({block: 'start'}), 400); } }, 200); })();</script>",
             unsafe_allow_javascript=True,
         )
-        with loading(key, 440):
-            rows = prediction_scope_rows(start, wt, scope, direction)
-            fig = (
-                None
-                if rows.empty
-                else countdown_off_chart(
-                    rows,
-                    {},
-                    [ALL_ROUTES],
-                    all_label=as_name(scope.label()),
-                    colors={ALL_ROUTES: BRAND},
-                )
+        rows = prediction_scope_rows(start, wt, scope, direction)
+        fig = (
+            None
+            if rows.empty
+            else countdown_off_chart(
+                rows,
+                {},
+                [ALL_ROUTES],
+                all_label=as_name(scope.label()),
+                colors={ALL_ROUTES: BRAND},
             )
-            if fig is None:
-                st.caption(not_enough(start, wt, "measured arrivals with a prediction"))
-            else:
-                show_chart(fig)
+        )
+        if fig is None:
+            st.caption(not_enough(start, wt, "measured arrivals with a prediction"))
+        else:
+            show_chart(fig)
         if link:
             params = {k: v for k, v in (("route", scope.route_id), ("stop", scope.stop_id)) if v}
             st.page_link("views/accuracy.py", label=PREDICTIONS_LINK, query_params=params)
@@ -3468,8 +3546,10 @@ def headline_metrics(
     )
 
 
-# the height of the four headline numbers, for the placeholder that holds their place
-HEADLINE_HEIGHT = 110
+def headline_height() -> int:
+    """The height of the four headline numbers, for the placeholder that holds their place: in
+    a row, or two by two on a phone."""
+    return 209 if is_mobile() else 104
 
 
 @section
@@ -3483,7 +3563,9 @@ def headline_card(
 ) -> None:
     """The four headline numbers of a report card (headline_metrics), each in a tile, for the
     route (in one direction) or stop the page is about."""
-    with st.container(key=f"headline_{key}"), loading(f"{key}_headline", HEADLINE_HEIGHT):
+    # a long label ("Typical bus on this route vs timetable") takes a second line in a row of four
+    height = headline_height() + (17 if len(what) > 22 and not is_mobile() else 0)
+    with st.container(key=f"headline_{key}"), loading(f"{key}_headline", height):
         tot, _ = scoped_lateness(start, wt, scope, direction)
         today = today_lateness(route_id=scope.route_id, stop_id=scope.stop_id, direction=direction)
         headline_metrics(tot, today, start, what)
@@ -4081,45 +4163,45 @@ def timetable_card(title: str, key: str, build, note: str = "") -> None:
             return
     with fold:
         day = timetable_day_picker(key)
-        with loading(f"tt_{key}", 300):
+        with loading(f"tt_{key}", 660):
             when, _ = timetable_services()[day]
             tt = build(day)
-        st.markdown(
-            f"<div class='ebw-ttday'>{TIMETABLE_DAYS[day]}"
-            + (f"<span>the schedule for {when:%a}, {fmt_date(when)}</span>" if when else "")
-            + "</div>",
-            unsafe_allow_html=True,
-        )
-        if tt.empty:
-            st.caption(f"No buses scheduled here on {TIMETABLE_DAYS[day]}.")
-            return
-        link_table(
-            tt.to_dict("records"),
-            [
-                {
-                    "key": c,
-                    "label": c,
-                    # as wide as the longest heading or times, so nothing runs into the next
-                    # column; on a phone the table scrolls sideways
-                    "width": "minmax(max-content, 1fr)",
-                    "bold": i == 0,
-                    "sort": None,  # a timetable reads in its own order
-                }
-                for i, c in enumerate(tt.columns)
-            ],
-            max_height=560,
-            key=f"tt{key}",
-        )
-        estimated = (
-            " LTD's schedule fixes times only at timepoints; the times here are worked out "
-            "from the timepoints either side, as trip planners do."
-            if tt.attrs.get("estimated")
-            else ""
-        )
-        st.caption(
-            (note + " " if note else "")
-            + f"From LTD's published schedule; holidays and detours can change it.{estimated}"
-        )
+            st.markdown(
+                f"<div class='ebw-ttday'>{TIMETABLE_DAYS[day]}"
+                + (f"<span>the schedule for {when:%a}, {fmt_date(when)}</span>" if when else "")
+                + "</div>",
+                unsafe_allow_html=True,
+            )
+            if tt.empty:
+                st.caption(f"No buses scheduled here on {TIMETABLE_DAYS[day]}.")
+                return
+            link_table(
+                tt.to_dict("records"),
+                [
+                    {
+                        "key": c,
+                        "label": c,
+                        # as wide as the longest heading or times, so nothing runs into the next
+                        # column; on a phone the table scrolls sideways
+                        "width": "minmax(max-content, 1fr)",
+                        "bold": i == 0,
+                        "sort": None,  # a timetable reads in its own order
+                    }
+                    for i, c in enumerate(tt.columns)
+                ],
+                max_height=560,
+                key=f"tt{key}",
+            )
+            estimated = (
+                " LTD's schedule fixes times only at timepoints; the times here are worked out "
+                "from the timepoints either side, as trip planners do."
+                if tt.attrs.get("estimated")
+                else ""
+            )
+            st.caption(
+                (note + " " if note else "")
+                + f"From LTD's published schedule; holidays and detours can change it.{estimated}"
+            )
 
 
 # ---------------------------------------- the predictions on show now, as they changed ----

@@ -27,6 +27,7 @@ from common import (
     data_note,
     data_now,
     empty_message,
+    feed_status,
     fmt_ago,
     fmt_delay,
     fmt_time,
@@ -127,13 +128,30 @@ def dashed(path: list, zoom: float, on_px: float = 9, off_px: float = 6) -> list
     return [d for d in out if len(d) >= 2]
 
 
+def _buses_expected() -> bool:
+    """Is a bus reporting, as far as the newest message says? (live_buses() shows the last 10
+    minutes.)"""
+    try:
+        feed = feed_status()
+    except Exception:  # noqa: BLE001 — only the size of a placeholder depends on it
+        return True
+    since = feed["s_since_message"]
+    return since is not None and since < 600 and feed["entities_in_latest"] > 0
+
+
 @live
 def live_map() -> None:
     live_status_line()
     map_h = 420 if is_mobile() else 560
-    with loading("live_map", map_h + 120):
-        buses = live_buses()
-    _draw_live_map(buses, map_h)
+    # The placeholder is as tall as the map with the choices and the legend around it (on a
+    # phone they take more lines), or as the note that stands in for it when no bus is
+    # reporting: the page already knows which from the newest message (feed_status).
+    if _buses_expected():
+        room = map_h + (367 if is_mobile() else 254)
+    else:
+        room = 85 if is_mobile() else 60
+    with loading("live_map", room):
+        _draw_live_map(live_buses(), map_h)
 
 
 def _draw_live_map(live: pd.DataFrame, map_h: int) -> None:
@@ -645,51 +663,53 @@ def alerts_card() -> None:
                 from cur
                 """
             )
-        now = pd.Timestamp.now(tz="UTC")
+            now = pd.Timestamp.now(tz="UTC")
 
-        def since(payload: dict, first_seen) -> tuple[pd.Timestamp | None, bool]:
-            """(when the alert began: its earliest period start, else when we first saw it;
-            whether it is over: every period LTD gives it has ended)."""
-            periods = payload.get("active_period", []) or []
-            starts = [int(p["start"]) for p in periods if p.get("start")]
-            ends = [p.get("end") for p in periods]
-            over = bool(periods) and all(e and int(e) < now.timestamp() for e in ends)
-            began = (
-                pd.Timestamp(min(starts), unit="s", tz="UTC")
-                if starts
-                else (pd.Timestamp(first_seen) if first_seen is not None else None)
-            )
-            return began, over
+            def since(payload: dict, first_seen) -> tuple[pd.Timestamp | None, bool]:
+                """(when the alert began: its earliest period start, else when we first saw it;
+                whether it is over: every period LTD gives it has ended)."""
+                periods = payload.get("active_period", []) or []
+                starts = [int(p["start"]) for p in periods if p.get("start")]
+                ends = [p.get("end") for p in periods]
+                over = bool(periods) and all(e and int(e) < now.timestamp() for e in ends)
+                began = (
+                    pd.Timestamp(min(starts), unit="s", tz="UTC")
+                    if starts
+                    else (pd.Timestamp(first_seen) if first_seen is not None else None)
+                )
+                return began, over
 
-        shown = []
-        for payload, first_seen in zip(alerts["payload"], alerts["first_seen"], strict=False):
-            began, over = since(payload, first_seen)
-            if over:
-                continue  # LTD still lists it, but every period it gave has ended
-            shown.append((-(began.timestamp() if began is not None else 0), payload, first_seen))
-
-        def texts(payload: dict) -> tuple[str, str]:
-            def first(field: str) -> str:
-                return next(
-                    (
-                        t.get("text")
-                        for t in payload.get(field, {}).get("translation", [])
-                        if t.get("text")
-                    ),
-                    "",
+            shown = []
+            for payload, first_seen in zip(alerts["payload"], alerts["first_seen"], strict=False):
+                began, over = since(payload, first_seen)
+                if over:
+                    continue  # LTD still lists it, but every period it gave has ended
+                shown.append(
+                    (-(began.timestamp() if began is not None else 0), payload, first_seen)
                 )
 
-            return first("header_text") or "Alert", first("description_text")
+            def texts(payload: dict) -> tuple[str, str]:
+                def first(field: str) -> str:
+                    return next(
+                        (
+                            t.get("text")
+                            for t in payload.get(field, {}).get("translation", [])
+                            if t.get("text")
+                        ),
+                        "",
+                    )
 
-        # every alert LTD still has up, newest first: LTD decides when an alert comes down, and
-        # one posted months ago can still apply (a repaving project running August to October)
-        if not shown:
-            st.caption("No current alerts.")
-        for _, payload, first_seen in sorted(shown, key=lambda t: t[0]):
-            header, desc = texts(payload)
-            when = alert_times(payload, first_seen)
-            with st.expander(f"{header}  ·  {when}" if when else header):
-                st.write(desc or "No details given.")
+                return first("header_text") or "Alert", first("description_text")
+
+            # every alert LTD still has up, newest first: LTD decides when an alert comes down, and
+            # one posted months ago can still apply (a repaving project running August to October)
+            if not shown:
+                st.caption("No current alerts.")
+            for _, payload, first_seen in sorted(shown, key=lambda t: t[0]):
+                header, desc = texts(payload)
+                when = alert_times(payload, first_seen)
+                with st.expander(f"{header}  ·  {when}" if when else header):
+                    st.write(desc or "No details given.")
 
 
 alerts_card()

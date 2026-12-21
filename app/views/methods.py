@@ -22,6 +22,7 @@ from common import (
     data_note,
     fmt_date,
     fmt_pct,
+    is_mobile,
     lateness,
     loading,
     local_today,
@@ -107,7 +108,7 @@ COVERAGE_LEFT = 78  # room left of the two coverage charts for their axis labels
 def coverage_card() -> None:
     with card("methods_coverage"):
         st.subheader("How much of the service we measured")
-        with loading("methods_coverage", 760):
+        with loading("methods_coverage", 1224 if is_mobile() else 940):
             _coverage()
 
 
@@ -395,7 +396,7 @@ def _faq_numbers() -> dict:
 def faq_card() -> None:
     with card("methods_faq"):
         st.subheader("Questions and answers")
-        with loading("methods_faq", 520):
+        with loading("methods_faq", 744 if is_mobile() else 700):
             for question, answer in questions(_faq_numbers()):
                 if question in ANSWERED_ON_METHODS_PAGE:  # in "How it's measured" at the top
                     continue

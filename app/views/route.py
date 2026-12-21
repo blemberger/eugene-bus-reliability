@@ -78,7 +78,7 @@ from common import (
 
 require_db()
 back_button("← All routes", page="views/routes.py")
-title_slot = st.empty()  # filled in once the route is known
+title_slot = st.container()  # filled in once the route is known
 require_marts()
 start, wt = page_filters()
 FV = str(current_fv())  # schedule version in force today
@@ -260,7 +260,7 @@ def along_card(route_id: str, direction: int | None, start: date, wt: str | None
             "falling means the timetable has slack there. Hover a point for its stop and "
             "numbers.",
         )
-        with loading("route_along", 520):
+        with loading("route_along", 460 if is_mobile() else 520):
             along = stops_along(route_id, direction, start, wt)
             if along.empty:
                 st.caption(not_enough(start, wt))
