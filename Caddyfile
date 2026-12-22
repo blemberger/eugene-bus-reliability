@@ -47,6 +47,12 @@
 		header Cache-Control no-cache
 		file_server
 	}
+	# What a visitor's browser showed: each page view sends one line saying how long its
+	# title and its sections took, and whether any stayed empty (app/static/seen.js). Nothing
+	# is answered or stored; the line is in the access log below, and `make fetch-dump` lists them.
+	handle /seen {
+		respond 204
+	}
 	handle {
 		reverse_proxy app:8501
 	}

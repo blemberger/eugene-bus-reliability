@@ -1,9 +1,13 @@
 """Render every dashboard page headlessly and report what a visitor would see.
 
-Run by `make dump` and `make fetch-dump` (appended to dump.txt), or on its own: python app/selfcheck.py
+Run by `make dump` and `make fetch-dump DEEP=1` (appended to dump.txt), or on its own:
+python app/selfcheck.py
 For each page: exceptions with their traceback, every error / warning / info message,
-the size of every table, and what each chart and map contains. Uses Streamlit's own
-test runner, the same database (DATABASE_URL) and the same code as `make app`.
+the size of every table, and what each chart and map contains. Then every route's own page,
+one line each: an error box, or a page without its numbers or charts, is marked PROBLEM.
+Uses Streamlit's own test runner, the same database (DATABASE_URL) and the same code as
+`make app`. It draws each page with nothing kept, from the database: a few minutes of the
+load of many visitors at once, which is why the quick dump leaves it out.
 """
 
 from __future__ import annotations
@@ -196,6 +200,63 @@ def run_page(page: str, label: str, state: dict | None = None, params: dict | No
         print("   " + traceback.format_exc().replace("\n", "\n   "))
 
 
+def every_route_report() -> None:
+    """Every route's own page, one line each. The pages above cover one busy route; a route
+    with little data, one direction or odd stops is where a page breaks, and nobody opens
+    most of them on a given day."""
+    from streamlit.testing.v1 import AppTest
+
+    quiet_streamlit_logs()
+
+    import common
+
+    section("EVERY ROUTE'S PAGE (one line each; PROBLEM = an error box, or no numbers or charts)")
+    try:
+        routes = [str(r) for r in common.routes_by_service()["route_id"]]
+    except Exception as exc:  # noqa: BLE001
+        print(f"!! could not list the routes: {exc!r}")
+        return
+    bad = 0
+    t_all = time.monotonic()
+    for route_id in routes:
+        try:
+            at = AppTest.from_file(str(APP_DIR / "streamlit_app.py"), default_timeout=120)
+            at.run()
+            at.switch_page("views/route.py")
+            at.query_params["route"] = route_id
+            t0 = time.monotonic()
+            at.run()
+            took = time.monotonic() - t0
+            numbers = len([m for m in at.metric if m.label != "-"])
+            charts = len(at.get("plotly_chart"))
+            tables = len([t for t in at.get("html") if "class='ebw-t'" in (t.proto.body or "")])
+            title = at.title[0].value if at.title else "(no title)"
+            wrong = [f"EXCEPTION {e.message}"[:200] for e in at.exception]
+            if not numbers:
+                wrong.append("no numbers")
+            if not charts:
+                wrong.append("no charts")
+            said = [str(el.value)[:90] for el in [*at.error, *at.warning, *at.info]]
+            bad += bool(wrong)
+            print(
+                f"   {'PROBLEM' if wrong else 'ok     '} route {route_id:>5s}  {took:4.1f} s  "
+                f"{numbers} numbers, {charts} charts, {tables} tables  {title}"
+                + (f"  | {'; '.join(wrong)}" if wrong else "")
+                + (f"  | messages: {said}" if wrong and said else "")
+            )
+            for e in at.exception:
+                for line in (e.stack_trace or [])[-6:]:
+                    print(f"         {line.rstrip()}")
+        except Exception:  # noqa: BLE001
+            bad += 1
+            print(f"   PROBLEM route {route_id:>5s}: the page test itself failed")
+            print("      " + traceback.format_exc().strip().splitlines()[-1][:200])
+    print(
+        f"   {len(routes)} route pages in {time.monotonic() - t_all:.0f} s: "
+        + ("every one drew its numbers and charts" if not bad else f"{bad} with a PROBLEM")
+    )
+
+
 def stop_names_report() -> None:
     """How LTD's stop names are rewritten for display (common.clean_stop_name), with examples."""
     import psycopg
@@ -352,6 +413,7 @@ def main() -> None:
             f"views/map.py with stop {ex['stop_id']}",
             {"live_stop_id": ex["stop_id"]},
         )
+    every_route_report()
     print("\n(end of self-check)")
 
 

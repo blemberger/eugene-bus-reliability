@@ -188,7 +188,16 @@ def _release(conn: psycopg.Connection) -> None:
 # (section, below), and on a small server a burst of queries all slow each other down, toward
 # the 20 s limit on any one of them (sql/schema/030_roles.sql); the rest wait their turn here,
 # which doesn't count against that limit.
+#
+# Two queues. The queries on the analysis tables (marts, intermediate, staging) are the heavy
+# ones: on a page nobody has opened lately several take 2 to 6 s each. Everything else is
+# light: the live feed (rt.*), the timetable (gtfs.*), and the small questions every page
+# asks first (is there a newer analysis build, a newer schedule, is the feed alive). With
+# one queue for all, a page whose results were all in memory still stood empty for seconds:
+# its first small question waited behind another visitor's three slow queries.
 _DB_SLOTS = threading.BoundedSemaphore(int(os.environ.get("DB_CONCURRENCY", "3")))
+_LIGHT_SLOTS = threading.BoundedSemaphore(int(os.environ.get("DB_CONCURRENCY_LIGHT", "3")))
+_HEAVY = re.compile(r"\b(?:from|join)\s+(?:marts|intermediate|staging)\.", re.IGNORECASE)
 # What the section being drawn has asked the database so far: [queries, seconds they took,
 # seconds waiting for a turn], for the line a slow redraw leaves in the log (_section).
 _ASKED: contextvars.ContextVar[list | None] = contextvars.ContextVar("_ASKED", default=None)
@@ -197,7 +206,7 @@ _ASKED: contextvars.ContextVar[list | None] = contextvars.ContextVar("_ASKED", d
 def _run(sql: str, params: tuple = ()) -> pd.DataFrame:
     """Run one read-only query and return a DataFrame (no caching)."""
     asked_at = time.monotonic()
-    with _DB_SLOTS:
+    with _DB_SLOTS if _HEAVY.search(sql) else _LIGHT_SLOTS:
         t0 = time.monotonic()
         conn = _connection()
         try:
@@ -3266,13 +3275,22 @@ def prediction_scope_rows(
         return off.assign(route_id=None)
     clause, wt_params = day_sql(wt)
     where, params = scope.where(direction)
+    # One direction of a route, every stop: the per-stop rows already added up
+    # (mart_prediction_direction_daily: a few hundred rows a day, where adding them up here
+    # took 1 to 6 s). Until the first update after that table was introduced has built it,
+    # and for a stop, the per-stop table.
+    table = "mart_prediction_stop_daily"
     try:
+        if scope.route_id and not scope.stop_id and direction is not None:
+            added_up = "marts.mart_prediction_direction_daily"
+            if q(f"select to_regclass('{added_up}') is not null as ok")["ok"][0]:
+                table = "mart_prediction_direction_daily"
         return q(
             f"""
             select basis, ahead_min, null::text as route_id, sum(n) as n,
                    sum(sum_abs_s)::float8 / nullif(sum(n), 0) as mean_abs_s,
                    {SIGNED_COUNT_SUMS}
-            from marts.mart_prediction_stop_daily
+            from marts.{table}
             where {since_sql(start)} {where} {clause}
             group by 1, 2
             """,

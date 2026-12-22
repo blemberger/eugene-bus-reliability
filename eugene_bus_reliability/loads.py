@@ -5,15 +5,22 @@ and only then asks for its page; the page's charts need a large file of their ow
 access log has when each of those requests started and ended, and site.page_view has how long
 the server took to draw the page. Put together per visit, they show where a slow first visit
 spent its time. `make server-dump` pipes the newest part of the access log into `loads`.
+
+The second report is what the browsers themselves say they showed. Each page view sends one
+line to /seen (app/static/seen.js, in the page): when its title was on screen, when every
+section had its content, whether the visitor left or 30 s passed before that, and any section
+left empty, error box or file that failed to load. Nothing on the server can see that: a
+page the server drew in half a second can stand empty in the browser for ten.
 """
 
 from __future__ import annotations
 
 import json
+import statistics
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import TextIO
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import psycopg
 
@@ -24,6 +31,10 @@ VISIT_S = 45
 # a browser that fetched at least this many of the site's files had none of them saved
 FIRST_VISIT_FILES = 40
 SHOWN = 20
+# the browsers' own reports: how many are listed, and how long a visitor who left had to have
+# waited for it to be listed with the problems
+SEEN_SHOWN = 30
+LEFT_WAITING_S = 4.0
 
 
 def requests(stream: TextIO, bots: bool = False) -> dict[tuple, list[dict]]:
@@ -39,11 +50,16 @@ def requests(stream: TextIO, bots: bool = False) -> dict[tuple, list[dict]]:
         except (ValueError, KeyError, TypeError):
             continue
         ua = ((request.get("headers") or {}).get("User-Agent") or [""])[0]
-        if request.get("method") != "GET" or not ua or (BOTS.search(ua) and not bots):
+        uri = urlsplit(request.get("uri", ""))
+        seen = uri.path == "/seen"  # a browser's report of what it showed: sent as a POST
+        if not seen and request.get("method") != "GET":
+            continue
+        if not ua or (BOTS.search(ua) and not bots):
             continue
         by_browser[(request.get("client_ip") or request.get("remote_ip"), ua)].append(
             {
-                "path": urlsplit(request.get("uri", "")).path or "/",
+                "path": uri.path or "/",
+                "query": uri.query if seen else "",
                 "start": start,
                 "end": end,
                 "status": entry.get("status"),
@@ -90,6 +106,125 @@ def visits(by_browser: dict[tuple, list[dict]]) -> list[dict]:
                 }
             )
     return sorted(out, key=lambda v: v["at"])
+
+
+def seen(by_browser: dict[tuple, list[dict]]) -> list[dict]:
+    """The page views the browsers reported (app/static/seen.js), oldest first."""
+    out = []
+    for asked in by_browser.values():
+        for r in asked:
+            if r["path"] != "/seen":
+                continue
+            said = dict(parse_qsl(r["query"], keep_blank_values=True))
+
+            def number(key: str, said: dict = said) -> int:
+                try:
+                    return max(0, int(said.get(key) or 0))
+                except ValueError:
+                    return 0
+
+            out.append(
+                {
+                    "at": r["end"],
+                    "page": (said.get("p") or "?")[:60],
+                    "phone": r["phone"],
+                    "loaded": said.get("k") == "load",  # the site was loaded; else a link in it
+                    "why": said.get("r") or "?",  # done, slow (30 s passed), late, left
+                    "title_s": number("t") / 1000,
+                    "first_s": number("f") / 1000,
+                    "all_s": number("a") / 1000,  # until complete, or until this report
+                    "sections": number("n"),
+                    "waiting": number("w"),
+                    "empty": [e for e in (said.get("e") or "").split(",") if e][:6],
+                    "error_boxes": number("x"),
+                    "files_failed": number("s"),
+                    "script_errors": number("j"),
+                    "background": said.get("b") == "1",
+                    "cover": said.get("c") == "1",  # the loading screen was still up
+                }
+            )
+    return sorted(out, key=lambda v: v["at"])
+
+
+def problem(v: dict) -> str:
+    """What was wrong with a reported page view, in words; '' when nothing was."""
+    parts = []
+    still = f"{v['waiting']} of {v['sections']} sections still loading"
+    if v["cover"]:
+        still = "the loading screen still up"
+    if v["why"] == "slow":
+        parts.append(f"NOT COMPLETE AFTER 30 s: {still}")
+    elif v["why"] == "late":
+        parts.append(f"complete only after {v['all_s']:.0f} s")
+    elif v["why"] == "left" and v["all_s"] >= LEFT_WAITING_S and (v["waiting"] or v["cover"]):
+        parts.append(f"the visitor LEFT after {v['all_s']:.1f} s: {still}")
+    if v["empty"]:
+        parts.append("EMPTY SECTION: " + ", ".join(v["empty"]))
+    if v["error_boxes"]:
+        parts.append(f"{v['error_boxes']} ERROR BOX(ES) on the page")
+    if v["files_failed"]:
+        parts.append(f"{v['files_failed']} of the site's FILES FAILED to load")
+    return "; ".join(parts)
+
+
+def seen_text(rows: list[dict]) -> str:
+    def when(v: dict) -> str:
+        return datetime.fromtimestamp(v["at"], tz=LOCAL_TZ).strftime("%b %d %H:%M:%S")
+
+    def who(v: dict) -> str:
+        return (
+            f"{when(v)} | {v['page']} | {'phone' if v['phone'] else 'computer'} | "
+            f"{'loaded the site' if v['loaded'] else 'link in the site'}"
+        )
+
+    lines = [
+        "Each page view reports itself once (app/static/seen.js): complete, not complete after",
+        "30 s, or left before it was. Seconds are from the browser asking for the site (loaded",
+        "the site) or from the click (link in the site). A view left within 1.5 s isn't reported.",
+    ]
+    if not rows:
+        return "\n".join([*lines, "(no reports in this part of the log)"])
+    bad = [(v, problem(v)) for v in rows]
+    bad = [(v, what) for v, what in bad if what]
+    done = [v for v in rows if v["why"] == "done" and not v["background"]]
+    lines.append(f"{len(rows)} reports since {when(rows[0])}; {len(bad)} with a problem.")
+    for label, some in (
+        ("loaded the site", [v for v in done if v["loaded"]]),
+        ("link in the site", [v for v in done if not v["loaded"]]),
+    ):
+        if some:
+            slowest = max(some, key=lambda v: v["all_s"])
+            lines.append(
+                f"  {label}, complete: {len(some)}; every section had its content after "
+                f"{statistics.median(v['all_s'] for v in some):.1f} s (median), "
+                f"{slowest['all_s']:.1f} s at the slowest ({slowest['page']}, {when(slowest)})"
+            )
+    if bad:
+        lines.append("PROBLEMS, newest last:")
+        lines += [f"{who(v)} | {what}" for v, what in bad[-SEEN_SHOWN:]]
+    else:
+        lines.append("PROBLEMS: none (no empty section, error box, failed file or long wait).")
+    lines.append("THE LATEST, newest last (seconds until: title | first section | all sections):")
+    lines.append("when | page | device | arrived by | title | first | all | note")
+    for v in rows[-SEEN_SHOWN:]:
+        if v["why"] in ("done", "late"):
+            times = (
+                f"{v['title_s']:.1f} | {f'{v["first_s"]:.1f}' if v['first_s'] else '-'} | "
+                f"{v['all_s']:.1f}"
+            )
+            note = f"{v['sections']} sections"
+        else:
+            times = f"{f'{v["title_s"]:.1f}' if v['title_s'] else '-'} | - | -"
+            note = (
+                f"{'left' if v['why'] == 'left' else 'not complete'} after {v['all_s']:.1f} s, "
+                f"{v['waiting']} of {v['sections']} sections still loading"
+            )
+        if v["background"]:
+            note += "; tab in the background (times don't count)"
+        if v["script_errors"]:
+            note += f"; {v['script_errors']} script error(s)"
+        lines.append(f"{who(v)} | {times} | {note}")
+    return "\n".join(lines)
 
 
 def add_server_time(cur: psycopg.Cursor, rows: list[dict]) -> None:
@@ -139,10 +274,13 @@ def text(rows: list[dict]) -> str:
 
 
 def main(database_url: str, stream: TextIO, bots: bool = False) -> None:
-    rows = visits(requests(stream, bots))
+    by_browser = requests(stream, bots)
+    rows = visits(by_browser)
     try:
         with psycopg.connect(database_url, connect_timeout=5) as conn, conn.cursor() as cur:
             add_server_time(cur, rows[-SHOWN:])
     except psycopg.Error as exc:
         print(f"(server times not available: {str(exc).strip().splitlines()[0][:120]})")
     print(text(rows))
+    print("\n== WHAT VISITORS' BROWSERS SHOWED (title, sections, anything empty or broken)")
+    print(seen_text(seen(by_browser)))

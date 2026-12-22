@@ -166,6 +166,8 @@ def shell() -> str:
         # a plain link a crawler can follow to the report pages (static_site.py)
         '<a href="/reports/">Every route and stop on one page</a></p>'
         f"{cards}</main></div><script>{SHELL_JS}</script>"
+        # what this browser showed, reported once per page view (static/seen.js)
+        f"<script>{(APP_STATIC / 'seen.js').read_text()}</script>"
     )
 
 

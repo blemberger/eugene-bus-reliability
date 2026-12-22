@@ -110,11 +110,17 @@ Plan, in order of when it bites:
   container's command). A result is kept only while someone has asked for it in the last 24
   hours, and after a restart nothing is recomputed until the first visitor arrives, so on a
   quiet site the visitor who waits for the database is often the only one that day. When the
-  site starts, and every 15 minutes after, it draws the seven pages in the menu over a
+  site starts, and every six hours after, it draws the seven pages in the menu over a
   connection to itself, as a browser would. Their results are then always in use: kept,
   recomputed after every build, and there before the first visitor. The Overview takes the
-  server 0.6 s with its results kept and 1.5 s or more without. A pass waits for a running
-  build to finish: beside one, on one processor, it took half a minute.
+  server 0.6 s with its results kept and 1.5 s or more without. A pass takes the one
+  processor for up to 20 s, so it stays clear of the builds: it waits for a running one to
+  finish and four minutes more.
+- **Two queues for the database** (`common._run`). The site runs three queries on the
+  analysis tables at a time, and three others: the live feed, the timetable, and the small
+  questions every page asks first (is there a newer build, is the feed alive). In one queue,
+  a page whose results were all in memory stood empty while its first small question waited
+  behind another visitor's slow ones; measured with slow queries of 3 s each, up to 44 s.
 - **Live pages ask only when LTD has something new.** A live section checks every 5 seconds
   for a newer message and redraws when there is one (every 30 s); the countdown between
   updates runs in the browser (`app/static/site.js`).
@@ -125,7 +131,19 @@ Plan, in order of when it bites:
   chart (3.5 MB with the map and table code fetched after it), cached by the browser for a
   year. `app/seo_index.py` puts a loading shell in the HTML (the header and empty cards,
   visible at once) and starts the download of the chart, map and table code early. Pages
-  travel over a websocket, compressed (`.streamlit/config.toml`).
+  travel over a websocket, compressed (`.streamlit/config.toml`). After the browser has
+  connected (0.5 to 0.7 s), most of a first visit is its own work starting Streamlit: with
+  the server idle, the title is on screen after 1.6 s and the first chart after 2.4 s in a
+  fast browser, 3.0 s and 4.5 s in one half as fast.
+- **A section that is waiting says so.** Each section holds its place with a grey box until
+  all of it is ready (`common.loading`); after one second the box reads "Loading…", after
+  six "Still loading: these numbers are being worked out right now" (`static/site.css`). A
+  route's or stop's page nobody has opened in a day asks the database for everything, 1 to
+  3 s and more during a build, and a row of pale boxes read as a blank page.
+- **A route's page, one direction: the predictions are added up beforehand**
+  (`mart_prediction_direction_daily`). Adding up the per-stop rows when the page was asked
+  for was its slowest question (1 s; 6 s for EmX). Lateness by hour and by stop for one
+  direction is still computed from the arrivals when asked (2.5 s for EmX).
 - **Caddy hands out the site's files itself** (`eugene_bus_reliability/web_files.py`,
   `Caddyfile`). Streamlit serves its scripts from the Python process that draws the pages,
   and a first visit asks for about 125 of them, then the charts' script, just as its page is

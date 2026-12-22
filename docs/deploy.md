@@ -115,11 +115,21 @@ only, and their prediction errors are kept as monthly counts.
   when bus positions last arrived, and how long updates take now against the week before. It
   only reads. Start here when something seems off.
 - **Laptop:** `make fetch-dump` builds a diagnostic snapshot on the server (collection
-  health, outages, the updates, visits step by step, every page rendered, memory, disk, log
-  errors) and copies it to `dump.txt`: a minute or two. `make fetch-dump DEEP=1` adds the
-  checks of the data and the methods (how arrivals are timed, the predictions, stop names
-  and order): about ten minutes of heavy reading during which the site is slow for visitors,
-  so it is for after a change to the analysis.
+  health, outages, the updates, visits step by step, what visitors' browsers showed, memory,
+  disk, log errors) and copies it to `dump.txt`: about a minute, and nothing in it slows the
+  site. `make fetch-dump DEEP=1` adds the checks of the data and the methods (how arrivals
+  are timed, the predictions, stop names and order) and draws every page and every route's
+  page from the database: about ten minutes during which the site is slow for visitors, so
+  it is for after a change to the analysis or to a page.
+- **What visitors' browsers showed.** Each page view reports itself once
+  (`app/static/seen.js`, in the page; `/seen` in the `Caddyfile`): when its title was on
+  screen and when every section had its content, or that 30 s passed or the visitor left
+  first, and any section left empty, error box or file that failed to load. The dump lists
+  them under "WHAT VISITORS' BROWSERS SHOWED", problems first. The page's address and times
+  only; no cookie, nothing about the visitor.
+- **The site checks its own main pages** each time it starts and every six hours
+  (`app/ready.py`): it draws the seven pages in the menu on the real data, and a page with an
+  error box is named in its log line. `make deploy` ends with that line (`PAGES: ok ...`).
 - **Google Analytics** is the site's traffic measure: the outside, standard one, the same your
   other sites can report to. Once, create a Google Analytics property for the site with a web
   data stream for its address, and put the stream's measurement id in the server's `.env`

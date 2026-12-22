@@ -61,6 +61,22 @@ header [data-testid='stToolbar'] > div {
 @keyframes ebw-late { from { --ebw-late: 0; } to { --ebw-late: 1; } }
 [class*='st-key-hold_'] { animation: ebw-late 0.2s ease 0.3s both; }
 [class*='st-key-wait_'], [class*='st-key-rest_'] { opacity: var(--ebw-late, 1); }
+/* A part still waiting after a second says so, and after six seconds why: a pale box alone
+   read as an empty section. In the middle of the box, or 150 px down a tall one, so it is on
+   the screen. (wait_ only: rest_ stands in for a moment at most.) */
+[class*='st-key-wait_'] { position: relative; }
+[class*='st-key-wait_']::before, [class*='st-key-wait_']::after {
+  position: absolute; left: 12px; right: 12px; top: min(50%, 150px); transform: translateY(-50%);
+  text-align: center; color: #4a5565; font-size: 0.95rem; font-weight: 500; line-height: 1.35;
+  pointer-events: none; opacity: 0;
+}
+[class*='st-key-wait_']::before { content: 'Loading\2026'; animation: ebw-says 5.1s linear 0.9s both; }
+[class*='st-key-wait_']::after {
+  content: 'Still loading: these numbers are being worked out right now.';
+  animation: ebw-says-on 0.3s ease 6s both;
+}
+@keyframes ebw-says { 0%, 100% { opacity: 0; } 5%, 95% { opacity: 1; } }
+@keyframes ebw-says-on { to { opacity: 1; } }
 /* While the block runs, the content is out of sight as far as it has come: the part shows
    the placeholder, then all of itself. (Opacity too: a control's label sets its own
    visibility.) */

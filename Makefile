@@ -94,8 +94,8 @@ dump:             ## what is needed to diagnose a problem, in dump.txt: pipeline
 	@python app/selfcheck.py >> dump.txt 2>&1 || echo "!! app self-check exited with an error (details above)" >> dump.txt
 	@echo "wrote $(CURDIR)/dump.txt ($$(wc -l < dump.txt) lines)"
 
-server-dump:      ## on the server (no venv there): the same dump, run inside the containers, plus memory, disk and log errors, into dump.txt
-	@echo "collecting pipeline state, then rendering every app page ($(if $(DEEP),about ten minutes; the site is slow for visitors meanwhile,a minute or two))..."
+server-dump:      ## on the server (no venv there): the same dump, run inside the containers, plus memory, disk, log errors and what visitors' browsers showed, into dump.txt; DEEP=1 adds the checks of the data and draws every page and every route's page
+	@echo "$(if $(DEEP),collecting pipeline state and logs; then checking the data and drawing every page (about ten minutes; the site is slow for visitors meanwhile),collecting pipeline state and logs (about a minute; nothing that slows the site))..."
 	@{ docker compose exec -T poller python -m eugene_bus_reliability dump $(if $(RAW),--raw) $(if $(DEEP),--deep) || echo "!! dump exited with an error (details above)"; \
 	  echo; echo "== SERVER: load, memory, disk, containers"; uptime; free -h; df -h /; du -sh data/raw; docker system df; \
 	  docker compose --profile web ps; docker stats --no-stream; \
@@ -111,11 +111,17 @@ server-dump:      ## on the server (no venv there): the same dump, run inside th
 	  echo; echo "== VISITS, step by step (from the web server's log, newest last)"; \
 	  docker compose --profile web exec -T caddy sh -c 'tail -n 40000 /data/access.log' \
 	    | docker compose exec -T poller python -m eugene_bus_reliability loads || echo "!! the visits report failed"; \
-	  echo; echo "== SELF-CHECK CONDITIONS (page times below are slower while an update runs)"; \
-	  echo "before: $$(docker compose exec -T poller python -m eugene_bus_reliability status | sed -n 3p)"; \
-	  docker compose --profile web exec -T app python app/selfcheck.py > /tmp/ebw-selfcheck.txt 2>&1 || echo "!! app self-check exited with an error (details below)"; \
-	  echo "after:  $$(docker compose exec -T poller python -m eugene_bus_reliability status | sed -n 3p)"; \
-	  echo; cat /tmp/ebw-selfcheck.txt; rm -f /tmp/ebw-selfcheck.txt; \
+	  if [ -n "$(DEEP)" ]; then \
+	    echo; echo "== SELF-CHECK CONDITIONS (page times below are slower while an update runs)"; \
+	    echo "before: $$(docker compose exec -T poller python -m eugene_bus_reliability status | sed -n 3p)"; \
+	    docker compose --profile web exec -T app python app/selfcheck.py > /tmp/ebw-selfcheck.txt 2>&1 || echo "!! app self-check exited with an error (details below)"; \
+	    echo "after:  $$(docker compose exec -T poller python -m eugene_bus_reliability status | sed -n 3p)"; \
+	    echo; cat /tmp/ebw-selfcheck.txt; rm -f /tmp/ebw-selfcheck.txt; \
+	  else \
+	    echo; echo "== APP SELF-CHECK: not in the quick dump (make fetch-dump DEEP=1 includes it)"; \
+	    echo "It draws every page and every route's page from the database with nothing kept: a few"; \
+	    echo "minutes during which the site is slow for visitors."; \
+	  fi; \
 	} > dump.txt 2>&1
 	@echo "wrote $(CURDIR)/dump.txt ($$(wc -l < dump.txt) lines)"
 
@@ -130,6 +136,12 @@ server-full-refresh: ## (switched off) recompute every past day in one job; see 
 
 server-wait-ready: ## on the server: watch the first update since the scheduler restarted; ends with READY, or says what happened instead (Ctrl+C only stops the watching)
 	@docker compose exec -T scheduler python -m eugene_bus_reliability wait-ready
+
+server-pages-check: ## on the server: the site's own check of its seven main pages on the real data, made each time it starts (app/ready.py)
+	@line="$$(docker compose --profile web logs --no-color --tail 5000 app 2>/dev/null | grep "keep-ready: " | tail -1 | sed "s/^.*keep-ready: //")"; \
+	if [ -z "$$line" ]; then echo "PAGES: not checked yet (the site draws its seven main pages once when it starts; make fetch-dump shows the result)."; \
+	else case "$$line" in *FAILED*) echo "PAGES: PROBLEM (the site's own check when it started): $$line"; echo "       Paste this line to Claude.";; \
+	  *) echo "PAGES: ok (the site's own check when it started): $$line";; esac; fi
 
 wait-ready:       ## from the laptop: the same watch, on the server (needs VPS_HOST in .env)
 	@test -n "$(VPS_HOST)" || { echo "add VPS_HOST=root@<server ip> to .env first"; exit 1; }
@@ -169,13 +181,13 @@ visitors:         ## from the laptop: the visitor report, laid out like WordPres
 	@scp -q $(VPS_HOST):$(VPS_DIR)/visitors.html visitors.html
 	@echo; echo "charts: visitors.html here (on Windows: explorer.exe visitors.html)"
 
-deploy:           ## from the laptop: bring the server up to date with GitHub, apply migrations, have Caddy check its Caddyfile, restart what changed, delete replaced images and old build cache, then watch the first update on the new code (needs VPS_HOST in .env)
+deploy:           ## from the laptop: bring the server up to date with GitHub, apply migrations, have Caddy check its Caddyfile, restart what changed, delete replaced images and old build cache, then watch the first update on the new code and show the site's own check of its main pages (needs VPS_HOST in .env)
 	@test -n "$(VPS_HOST)" || { echo "add VPS_HOST=root@<server ip> to .env first"; exit 1; }
 	@test -z "$$(git status --porcelain)" || { echo "you have unsaved changes here: commit and push them first"; exit 1; }
 	@git fetch -q && test "$$(git rev-parse HEAD)" = "$$(git rev-parse @{u})" || { echo "this laptop and GitHub differ: git push (or git pull) first"; exit 1; }
-	ssh $(VPS_HOST) 'cd $(VPS_DIR) && git pull --ff-only && docker compose up -d --wait db && make migrate && { docker compose --profile web run --rm --no-deps -T caddy caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile > /dev/null || { echo "STOPPED: Caddy does not accept the new Caddyfile (its message is above). Nothing was rebuilt or restarted: the site runs on as before."; exit 1; }; } && docker compose --profile web up -d --build db poller scheduler app caddy && docker compose --profile web restart caddy && docker image prune -f && docker builder prune -f --filter until=24h && docker compose --profile web ps && echo && make -s server-wait-ready'
+	ssh $(VPS_HOST) 'cd $(VPS_DIR) && git pull --ff-only && docker compose up -d --wait db && make migrate && { docker compose --profile web run --rm --no-deps -T caddy caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile > /dev/null || { echo "STOPPED: Caddy does not accept the new Caddyfile (its message is above). Nothing was rebuilt or restarted: the site runs on as before."; exit 1; }; } && docker compose --profile web up -d --build db poller scheduler app caddy && docker compose --profile web restart caddy && docker image prune -f && docker builder prune -f --filter until=24h && docker compose --profile web ps && echo && { make -s server-wait-ready; ready=$$?; make -s server-pages-check; exit $$ready; }'
 
-fetch-dump:       ## from the laptop: make the server's dump and copy it here as dump.txt (needs VPS_HOST in .env); DEEP=1 adds the checks of the data and methods: about ten minutes, and the site is slow meanwhile
+fetch-dump:       ## from the laptop: make the server's dump and copy it here as dump.txt (needs VPS_HOST in .env): about a minute, nothing that slows the site; DEEP=1 adds the checks of the data and methods and draws every page and every route's page: about ten minutes, and the site is slow meanwhile
 	@test -n "$(VPS_HOST)" || { echo "add VPS_HOST=root@<server ip> to .env first"; exit 1; }
 	ssh $(VPS_HOST) 'cd $(VPS_DIR) && make server-dump$(if $(DEEP), DEEP=1)'
 	scp -q $(VPS_HOST):$(VPS_DIR)/dump.txt dump.txt

@@ -382,6 +382,73 @@ def prediction_strips_check(cur: psycopg.Cursor) -> None:
         cur.connection.rollback()
 
 
+# A route's own page shows one direction of the route, and works out lateness by hour and at
+# each stop from that direction's arrivals when it is asked (app/common.py scope_lateness,
+# app/views/route.py stops_along): its two slowest questions on a page nobody has opened
+# lately. As the page asks them, for the last 30 days, the second without the step that puts
+# the stops in order along the route.
+ROUTE_PAGE_QUESTIONS = {
+    "lateness by hour": """
+        select hour_local, count(*) as n,
+               percentile_cont(0.5) within group (order by delay_s) as median_delay_s,
+               percentile_cont(0.1) within group (order by delay_s) as p10_delay_s,
+               percentile_cont(0.9) within group (order by delay_s) as p90_delay_s,
+               avg(abs(delay_s)) as mean_abs_delay_s, count(distinct service_date) as n_days
+        from marts.fct_stop_events
+        where status is not null and service_date >= current_date - 29
+          and route_id = %s and direction_id = %s
+        group by grouping sets ((), (hour_local))
+    """,
+    "lateness at each stop": """
+        select stop_sequence, min(stop_id::text) as stop_id, bool_or(is_timepoint) as is_timepoint,
+               count(*) as n, avg(abs(delay_s)) as mean_abs,
+               percentile_cont(0.5) within group (order by delay_s) as median_delay,
+               percentile_cont(0.1) within group (order by delay_s) as p10,
+               percentile_cont(0.9) within group (order by delay_s) as p90
+        from marts.fct_stop_events e
+        where e.route_id = %s and e.service_date >= current_date - 29
+          and e.status is not null and e.direction_id = %s
+        group by 1 having count(*) >= 5
+    """,
+}
+
+
+def route_page_cost(cur: psycopg.Cursor) -> None:
+    """Where the route page's two slowest questions spend their time, for the busiest route:
+    Postgres's own account (EXPLAIN ANALYZE) of each, run once. It says how many rows were
+    read to keep how many, how much came from disk and how much from memory, and how long
+    reading and sorting took: what decides between an index that holds what these questions
+    need and tables added up beforehand. Two queries, a few seconds."""
+    try:
+        cur.execute(
+            """
+            select route_id, min(direction_id), count(*) from marts.fct_stop_events
+            where service_date >= current_date - 7 and status is not null
+              and direction_id is not null
+            group by 1 order by 3 desc limit 1
+            """
+        )
+        row = cur.fetchone()
+        if row is None:
+            print("(no scored arrivals in the last 7 days)")
+            return
+        route, direction, n = row
+        print(f"The busiest route: {route}, direction {direction} ({n:,} arrivals in 7 days).")
+        try:  # how long reading from disk took (a setting only the database's owner may change)
+            cur.execute("set track_io_timing = on")
+        except psycopg.Error:
+            cur.connection.rollback()
+        for name, sql in ROUTE_PAGE_QUESTIONS.items():
+            print(f"-- {name}:")
+            cur.execute("explain (analyze, buffers) " + sql, (route, direction))
+            for (line,) in cur.fetchall()[:40]:
+                print("   " + line[:170])
+        cur.connection.rollback()  # (ends the setting with the transaction's other effects: none)
+    except psycopg.Error as e:
+        cur.connection.rollback()
+        print(f"(not available: {str(e).strip().splitlines()[0][:200]})")
+
+
 def main(settings: Settings, raw: bool = False, deep: bool = False) -> None:
     """The quick dump: the collector, the updates, disk, page and visit times, the server
     and its logs; under two minutes of light reading. deep adds the checks of the data and
@@ -1651,6 +1718,9 @@ def main(settings: Settings, raw: bool = False, deep: bool = False) -> None:
         except psycopg.Error as e:
             cur.connection.rollback()
             print(f"(not available: {e})")
+
+        section("ROUTE PAGE, ONE DIRECTION: where its two slowest questions spend their time")
+        route_page_cost(cur)
 
         coverage_by_hour(settings, cur)
 
