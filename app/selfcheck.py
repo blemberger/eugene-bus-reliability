@@ -102,7 +102,8 @@ def report(at, label: str, seconds: float) -> None:
     for kind in ("error", "warning", "info", "success"):
         for el in getattr(at, kind):
             print(f"   {kind.upper()}: {str(el.value)[:400]}")
-    for i, m in enumerate(at.metric):
+    # (not the tile common.warm_up() keeps out of sight on every page, labelled "-")
+    for i, m in enumerate(m for m in at.metric if m.label != "-"):
         print(f"   metric {i}: {m.label} = {m.value}")
     for h in at.get("html"):  # the live countdown (common.live_status_line), as text
         body = getattr(h.proto, "body", "") or ""

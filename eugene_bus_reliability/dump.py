@@ -10,6 +10,7 @@ from __future__ import annotations
 import gzip
 import shutil
 import subprocess
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -29,8 +30,18 @@ HORIZON_BAND_SQL = (
 )
 
 
-def section(title: str) -> None:
-    print(f"\n== {title}")
+_SECTION = {"started": 0.0}
+
+
+def section(title: str | None) -> None:
+    """Start a section (None: only close the last one). A section that kept the database busy
+    for 5 s or more says so, so that the dump's own load can be seen and trimmed."""
+    now = time.monotonic()
+    if _SECTION["started"] and now - _SECTION["started"] >= 5:
+        print(f"(this section took {now - _SECTION['started']:.0f} s)")
+    _SECTION["started"] = now
+    if title is not None:
+        print(f"\n== {title}")
 
 
 def show(cur: psycopg.Cursor, sql: str, params: tuple = (), limit: int = 30) -> None:
@@ -1610,8 +1621,10 @@ def main(settings: Settings, raw: bool = False) -> None:
                        round(max(v.load_ms)::numeric / 1000, 1) slowest_s
                 from site.page_view v
                 left join lateral (
+                    -- (an update that was cut off has no end: counted, it would mark every
+                    -- view after it)
                     select true as during from analytics.build_log l
-                    where v.viewed_at between l.started_at and coalesce(l.finished_at, now()) limit 1
+                    where v.viewed_at between l.started_at and l.finished_at limit 1
                 ) b on true
                 where v.device <> 'bot' and v.load_ms is not null
                   and v.viewed_at > now() - interval '7 days'
@@ -1744,6 +1757,7 @@ def main(settings: Settings, raw: bool = False) -> None:
 
     # Inside a container (`make server-dump`) there is no docker command; the server dump
     # collects the container logs itself instead.
+    section(None)
     if shutil.which("docker") is None:
         print("\n(end)")
         return

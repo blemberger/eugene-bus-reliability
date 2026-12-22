@@ -129,3 +129,16 @@ def test_the_update_tells_dbt_which_days_are_final(tmp_path, monkeypatch):
     monkeypatch.setattr(scheduler, "final_before", lambda settings: "2026-12-18")
     assert scheduler.run_dbt_build(None)
     assert calls == [["build", "--vars", '{"final_before": "2026-12-18"}']]
+
+
+def test_a_freshness_check_that_hangs_does_not_stop_the_rest_of_the_cycle(monkeypatch, caplog):
+    """The check runs after every update, before the report pages and the removal of old
+    detail; cut off on a busy database, it used to end the cycle with an exception."""
+
+    def hangs(args, timeout):
+        raise subprocess.TimeoutExpired(cmd="dbt", timeout=timeout)
+
+    monkeypatch.setattr(scheduler, "_dbt", hangs)
+    with caplog.at_level("ERROR"):
+        scheduler.run_source_freshness(settings=None)
+    assert "CUT OFF after 5 minutes" in caplog.text

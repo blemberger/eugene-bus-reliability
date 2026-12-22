@@ -97,6 +97,14 @@ Plan, in order of when it bites:
   of queries is saved to disk, so a restarted site recomputes them before anyone asks.
   A period such as "last 30 days" is written relative to today in the SQL itself
   (`common.since_sql`), so the same query answers the same question the next day.
+- **The site keeps its own main pages ready** (`app/ready.py`, started by `app/serve.py`, the
+  container's command). A result is kept only while someone has asked for it in the last 24
+  hours, and after a restart nothing is recomputed until the first visitor arrives, so on a
+  quiet site the visitor who waits for the database is often the only one that day. When the
+  site starts, and every 15 minutes after, it draws the seven pages in the menu over a
+  connection to itself, as a browser would. Their results are then always in use: kept,
+  recomputed after every build, and there before the first visitor. The Overview takes the
+  server 0.6 s with its results kept and 1.5 s or more without.
 - **Live pages ask only when LTD has something new.** A live section checks every 5 seconds
   for a newer message and redraws when there is one (every 30 s); the countdown between
   updates runs in the browser (`app/static/site.js`).

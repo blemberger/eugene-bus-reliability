@@ -9,4 +9,5 @@ COPY app ./app
 RUN python app/seo_index.py
 COPY .streamlit ./.streamlit
 EXPOSE 8501
-CMD ["streamlit", "run", "app/streamlit_app.py", "--server.port=8501", "--server.address=0.0.0.0"]
+# Streamlit, and beside it the thread that keeps the main pages ready (app/serve.py)
+CMD ["python", "app/serve.py", "--server.port=8501", "--server.address=0.0.0.0"]

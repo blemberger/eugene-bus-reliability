@@ -46,18 +46,19 @@ HEAD = (
 ICON = '<link rel="icon" type="image/svg+xml" href="/favicon.svg" />'
 
 # Streamlit's front end comes in pieces, each fetched the first time a page needs it.
-# - NOW: the controls and links at the top of every page: small (about 160 KB together), and
-#   run, not only fetched, as soon as the app itself has started. Asked for only when the first
-#   one is about to be drawn, Streamlit puts a grey bar in its place until it next has time to
-#   draw, and on a page full of charts that is most of a second later.
-# - SOON: the chart code and the number tiles (1.9 MB). Fetched once the page's title is on
+# - NOW: the controls and links at the top of every page and the number tiles: small (about
+#   1 MB together, a third of that on the wire), and run, not only fetched, as soon as the app
+#   itself has started. Asked for only when the first one is about to be drawn, Streamlit puts
+#   a grey bar in its place until it next has time to draw, and on a page full of charts that
+#   is most of a second later.
+# - SOON: the chart code (4 MB, 1.3 MB on the wire). Fetched once the page's title is on
 #   screen. Earlier, the download shares the connection with the files the title itself needs
-#   and holds it back by most of a second; later (Streamlit asks only when the first chart is
-#   about to be drawn), the chart waits for it.
+#   and holds title and numbers back by about half a second on a 20 Mbit/s line; later
+#   (Streamlit asks only when the first chart is about to be drawn), the chart waits for it.
 # - LATER: what the pages opened next need (the live map, the tables on a stop's and a
 #   route's page), fetched a few seconds after, when the first page has been drawn.
-NOW = ["Html", "ButtonGroup", "Selectbox", "PageLink"]
-SOON = ["PlotlyChart", "Metric"]
+NOW = ["Html", "ButtonGroup", "Selectbox", "PageLink", "Metric"]
+SOON = ["PlotlyChart"]
 LATER = ["DeckGlJsonChart", "DataFrame", "TextInput", "Expander", "Button"]
 LATER_FONTS = ["MaterialSymbols-Rounded"]  # the icons on the live map's controls
 LATER_AFTER_MS = 4000

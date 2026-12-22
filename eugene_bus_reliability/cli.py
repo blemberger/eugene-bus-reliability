@@ -30,6 +30,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--log", action="store_true", help="read the access log on stdin")
 
     p = sub.add_parser(
+        "loads",
+        help="how long visits took to load, step by step (the web server's access log on stdin)",
+    )
+    p.add_argument("--bots", action="store_true", help="include bots and test browsers")
+
+    p = sub.add_parser(
         "dump", help="diagnostic snapshot: collection health, feed shape, analysis layer"
     )
     p.add_argument("--raw", action="store_true", help="also print the newest raw feed messages")
@@ -93,6 +99,11 @@ def main(argv: list[str] | None = None) -> None:
         from eugene_bus_reliability import visitors
 
         visitors.main(settings.database_url, args.html, args.log)
+
+    elif args.cmd == "loads":
+        from eugene_bus_reliability import loads
+
+        loads.main(settings.database_url, sys.stdin, args.bots)
 
     elif args.cmd == "report":
         from eugene_bus_reliability import report

@@ -281,8 +281,20 @@ def wait_ready(
         time.sleep(poll_seconds)
 
 
+FRESHNESS_TIMEOUT_S = 300
+
+
 def run_source_freshness(settings: Settings) -> None:
-    result = _dbt(["source", "freshness"], timeout=300)
+    try:
+        result = _dbt(["source", "freshness"], timeout=FRESHNESS_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        # (a busy database: the check itself reads one small table)
+        log.error(
+            "source freshness check CUT OFF after %d minutes without an answer; the next "
+            "update checks again",
+            FRESHNESS_TIMEOUT_S // 60,
+        )
+        return
     lines = [ln for ln in result.stdout.splitlines() if "freshness of" in ln]
     if result.returncode != 0 and not lines:
         # dbt didn't get as far as checking (the same error as the build, usually)
@@ -337,12 +349,13 @@ def main(settings: Settings, daily_hour_utc: int = 10) -> None:
                     last_pages = now
                     try:
                         static_site.build(settings.database_url)
-                    except Exception:
-                        log.exception("writing the plain report pages failed")
+                    except Exception as exc:
+                        log.exception("writing the plain report pages failed: %r", exc)
                 try:
                     retention.run(settings)
-                except Exception:
-                    log.exception("removing old detail failed")
-        except Exception:
-            log.exception("scheduled job failed")
+                except Exception as exc:
+                    log.exception("removing old detail failed: %r", exc)
+        except Exception as exc:
+            # the cause on this line: the dump lists the lines with ERROR, not what follows them
+            log.exception("scheduled job failed: %r", exc)
         time.sleep(30)

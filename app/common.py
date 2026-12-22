@@ -570,6 +570,7 @@ def warm_up() -> None:
         st.button("-", key="_warm_button")
         st.page_link("views/overview.py", label="-")
         st.expander("-")
+        st.metric("-", "-")
 
 
 @contextlib.contextmanager

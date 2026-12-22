@@ -67,10 +67,14 @@ header [data-testid='stToolbar'] > div {
 [class*='st-key-hold_']:has(> * > [class*='st-key-wait_']) > * > [class*='st-key-body_'] { visibility: hidden; opacity: 0; pointer-events: none; }
 /* After the block the placeholder is out of the layout, unless Streamlit is still fetching the
    code that draws something in the content and shows a thin bar of its own (stSkeleton) for
-   it: then the placeholder stays and the content waits out of sight. */
+   it, in a box that will change height when the real thing arrives (height='auto': a number
+   tile, a table): then the placeholder stays and the content waits out of sight. */
 [class*='st-key-rest_'] { display: none !important; }
-[class*='st-key-hold_']:has(> * > [class*='st-key-body_'] [data-testid='stSkeleton']) > * > [class*='st-key-rest_'] { display: flex !important; }
-[class*='st-key-hold_']:has(> * > [class*='st-key-rest_']) > * > [class*='st-key-body_']:has([data-testid='stSkeleton']) { visibility: hidden; opacity: 0; pointer-events: none; }
+[class*='st-key-hold_']:has(> * > [class*='st-key-body_'] [data-testid='stElementContainer'][height='auto'] > [data-testid='stSkeleton']) > * > [class*='st-key-rest_'] { display: flex !important; }
+[class*='st-key-hold_']:has(> * > [class*='st-key-rest_']) > * > [class*='st-key-body_']:has([data-testid='stElementContainer'][height='auto'] > [data-testid='stSkeleton']) { visibility: hidden; opacity: 0; pointer-events: none; }
+/* A chart whose code is still being fetched already has its box at full height: the content
+   around it doesn't wait for it, and Streamlit's bar fills the box until the chart is drawn. */
+[data-testid='stElementContainer']:not([height='auto']) > [data-testid='stSkeleton'] { height: 100% !important; border-radius: 10px; }
 
 /* ---- type --------------------------------------------------------------------------- */
 
