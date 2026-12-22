@@ -89,6 +89,15 @@ Plan, in order of when it bites:
   queries side by side and fill in as each finishes. A choice made inside a card redraws that
   card only. The site runs at most three queries at a time over all visitors (`DB_CONCURRENCY`),
   so a burst can't slow every query toward the statement timeout.
+- **One choice of route and stop per page** (`common.scope_picker`). The three charts about
+  a route and a stop (by time of day, predictions, over time) each offer the route buttons
+  and the stop list, and all three show the same choice, as they all follow the page's
+  period and days. One made in any of them redraws the three, the one it was made in first
+  (their sections have keys, and the control's callback names them to `st.rerun`). Every
+  route's numbers come in the same kept results as all routes together (the lateness table's
+  rows without a stop, today's typical bus, the trend's days, the stop lists), so choosing a
+  route on a page that has been drawn asks the database nothing. A stop does: its numbers
+  are computed from its own arrivals.
 - **Query results outlive the build they came from** (`eugene_bus_reliability/stale_cache.py`).
   Everything read from the analysis changes only when a build lands, so each result is kept
   with the build it was computed from. After a new build the earlier result is still served,
@@ -104,17 +113,29 @@ Plan, in order of when it bites:
   site starts, and every 15 minutes after, it draws the seven pages in the menu over a
   connection to itself, as a browser would. Their results are then always in use: kept,
   recomputed after every build, and there before the first visitor. The Overview takes the
-  server 0.6 s with its results kept and 1.5 s or more without.
+  server 0.6 s with its results kept and 1.5 s or more without. A pass waits for a running
+  build to finish: beside one, on one processor, it took half a minute.
 - **Live pages ask only when LTD has something new.** A live section checks every 5 seconds
   for a newer message and redraws when there is one (every 30 s); the countdown between
   updates runs in the browser (`app/static/site.js`).
 - **Links between pages don't reload the site.** A link in a table or a card is followed the
   way Streamlit follows the browser's Back button (`site.js`), about a second faster than
   loading the app again.
-- **The first visit.** Streamlit's front end is about 2.4 MB compressed, cached by the
-  browser for a year. `app/seo_index.py` puts a loading shell in the HTML (the header and
-  empty cards, visible at once) and starts the download of the chart, map and table code
-  early. Pages travel over a websocket, compressed (`.streamlit/config.toml`).
+- **The first visit.** Streamlit's front end is about 2 MB compressed before the first
+  chart (3.5 MB with the map and table code fetched after it), cached by the browser for a
+  year. `app/seo_index.py` puts a loading shell in the HTML (the header and empty cards,
+  visible at once) and starts the download of the chart, map and table code early. Pages
+  travel over a websocket, compressed (`.streamlit/config.toml`).
+- **Caddy hands out the site's files itself** (`eugene_bus_reliability/web_files.py`,
+  `Caddyfile`). Streamlit serves its scripts from the Python process that draws the pages,
+  and a first visit asks for about 125 of them, then the charts' script, just as its page is
+  being drawn: on the server that script took 2 to 5 s to arrive during a visit and 0.5 s
+  when the app was idle. The image build compresses each script beforehand (zstd and gzip);
+  each time the app starts it copies them and the page to a volume Caddy serves from disk
+  (`web_files`). A file Caddy doesn't find there it asks the app for, as before. While the
+  app restarts during a deploy, a visitor gets the loading screen from Caddy and the page
+  when the app is back. After an update of Streamlit itself, files of the earlier version
+  stay 30 days for tabs opened before it.
 
 ## Operational risks and their mitigations
 

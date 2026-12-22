@@ -39,6 +39,12 @@ def main(argv: list[str] | None = None) -> None:
         "dump", help="diagnostic snapshot: collection health, feed shape, analysis layer"
     )
     p.add_argument("--raw", action="store_true", help="also print the newest raw feed messages")
+    p.add_argument(
+        "--deep",
+        action="store_true",
+        help="also check the data and the methods: about ten minutes of heavy reading, during "
+        "which the site is slow",
+    )
 
     p = sub.add_parser("replay", help="store any archived feed messages missing from the database")
     p.add_argument(
@@ -113,7 +119,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "dump":
         from eugene_bus_reliability import dump
 
-        dump.main(settings, raw=args.raw)
+        dump.main(settings, raw=args.raw, deep=args.deep)
 
     elif args.cmd == "replay":
         from datetime import UTC, datetime

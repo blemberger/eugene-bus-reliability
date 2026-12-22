@@ -97,9 +97,12 @@ services:
       WARM_FILE: /cache/warm_queries.pkl
       # Google Analytics, when .env names the site's id (eugene_bus_reliability/analytics.py)
       GA_MEASUREMENT_ID: ${GA_MEASUREMENT_ID:-}
+      # where the site puts its own files for Caddy to hand out (web_files.py)
+      WEB_FILES_DIR: /web
     volumes:
       - ./data/raw:/data/raw:ro
       - app_cache:/cache
+      - web_files:/web
     expose: ["8501"]
     # If a rush of visitors uses up memory, only the site restarts; the database and the
     # collector keep running. It normally uses about 200 MB.
@@ -118,6 +121,8 @@ services:
       - caddy_config:/config
       # the plain report pages the scheduler writes (/reports/, sitemap.xml, robots.txt)
       - site:/srv/site:ro
+      # the site's own scripts, styles and page, copied there by the app when it starts
+      - web_files:/srv/web:ro
     environment:
       SITE_ADDRESS: ${SITE_ADDRESS:-:80}
 
@@ -127,3 +132,4 @@ volumes:
   caddy_config:
   app_cache:
   site:
+  web_files:

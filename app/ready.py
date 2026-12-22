@@ -7,7 +7,10 @@ often the only one that day: 1.5 s and more for the Overview, where kept results
 So the site asks itself. When it starts, and every quarter of an hour after, keep_ready()
 draws each main page with its default choices over a connection to its own server, exactly as
 a browser would. The results are then always in use, so common.refresh_queries() brings them
-up to date after every update and they are there before the first visitor.
+up to date after every update and they are there before the first visitor. A pass waits for
+an update of the analysis to finish first: the updates also come every quarter of an hour,
+and on a server with one processor a pass beside one took half a minute, with every visitor's
+page waiting behind both.
 
 Started by serve.py, in a thread beside Streamlit. Its visits carry the cookie that keeps a
 browser out of the visitor counts (common.not_counted), and a browser name of their own.
@@ -15,8 +18,10 @@ browser out of the visitor counts (common.not_counted), and a browser name of th
 
 from __future__ import annotations
 
+import os
 import time
 
+import psycopg
 from streamlit.proto.BackMsg_pb2 import BackMsg
 from streamlit.proto.ForwardMsg_pb2 import ForwardMsg
 from websockets.sync.client import connect
@@ -30,6 +35,34 @@ EVERY_S = 15 * 60
 AGENT = "EugeneBusWatch-keep-ready"
 # a pass is reported when it took longer than this, when a page failed, and the first time
 REPORT_OVER_S = 5.0
+# how long a pass waits for a running update to finish (they take 3 to 7 minutes), and how
+# often it looks
+WAIT_FOR_UPDATE_S = 10 * 60
+LOOK_EVERY_S = 15
+
+
+def update_running() -> bool:
+    """Is an update of the analysis running now? The scheduler writes a row to
+    analytics.build_log when one starts and fills in its end when it finishes; a start from
+    over half an hour ago without an end is an update that was cut off. False when the
+    database can't be asked."""
+    try:
+        with psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=5) as conn:
+            row = conn.execute(
+                "select count(*) from analytics.build_log "
+                "where finished_at is null and started_at > now() - interval '30 minutes'"
+            ).fetchone()
+        return bool(row and row[0])
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def wait_for_update() -> float:
+    """Wait while an update is running (at most WAIT_FOR_UPDATE_S); return the seconds waited."""
+    t0 = time.monotonic()
+    while update_running() and time.monotonic() - t0 < WAIT_FOR_UPDATE_S:
+        time.sleep(LOOK_EVERY_S)
+    return time.monotonic() - t0
 
 
 def draw(page: str, port: int, timeout: float = 180.0) -> float:
@@ -77,10 +110,13 @@ def one_pass(port: int) -> tuple[dict[str, float], dict[str, str]]:
 
 
 def keep_ready(port: int = 8501) -> None:
-    """Forever: draw the main pages, then wait EVERY_S. One line in the log for the first
-    pass since the site started, and after that only for a slow pass or a failed page."""
+    """Forever: draw the main pages, then wait EVERY_S, and for a running update to finish
+    (the first pass doesn't wait: the site has just started and has nothing ready). One line
+    in the log for the first pass since the site started, and after that only for a slow
+    pass or a failed page."""
     first = True
     while True:
+        waited = 0.0 if first else wait_for_update()
         try:
             took, failed = one_pass(port)
         except Exception as exc:  # noqa: BLE001 — never let the thread end
@@ -95,6 +131,7 @@ def keep_ready(port: int = 8501) -> None:
                 f"keep-ready: {len(took)} main pages drawn in {total:.1f} s"
                 + (" since the site started" if first else "")
                 + (f" (slowest: {slowest} {took[slowest]:.1f} s)" if slowest else "")
+                + (f", after waiting {waited:.0f} s for an update to finish" if waited > 1 else "")
                 + (f"; FAILED: {failed}" if failed else ""),
                 flush=True,
             )

@@ -6,6 +6,16 @@ headless = true
 # milliseconds of work.
 enableWebsocketCompression = true
 
+[runner]
+# By default Streamlit runs Python's full garbage collection after every run of a page or
+# of a part of one. Here that took a tenth of a second each time, with the whole site
+# standing still: after every page, every click, and every 5-second check of a live page in
+# every open tab. Python's own collector, always at work in the background, is enough. With
+# it alone, three visitors drawing pages without a pause left the site at 370 MB after a
+# minute (360 MB with the full collections) and at 380 MB after three, and drew 40% more
+# pages a minute.
+postScriptGC = false
+
 [browser]
 gatherUsageStats = false
 

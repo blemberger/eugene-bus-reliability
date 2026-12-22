@@ -78,7 +78,9 @@ make deploy
 ```
 
 It checks that the laptop matches GitHub, then on the server: pulls the code, applies any
-new migrations, rebuilds and restarts what changed, and reloads Caddy. The database and
+new migrations, has Caddy check the `Caddyfile` (one it doesn't accept stops the deploy
+there, with the site running on as before), rebuilds and restarts what changed, and
+restarts Caddy (which reads the file again only when it starts). The database and
 the raw archive are untouched. Model changes take effect at the next 15-minute update, or
 immediately with `make server-dbt-build` run on the server. Every update recomputes today's
 service day, and yesterday's until about 6 am, and nothing older. `make deploy` then watches the first update on the new
@@ -112,9 +114,12 @@ only, and their prediction errors are kept as monthly counts.
   step has taken against that step's usual time, any database query running over 20 minutes,
   when bus positions last arrived, and how long updates take now against the week before. It
   only reads. Start here when something seems off.
-- **Laptop:** `make fetch-dump` builds a full diagnostic snapshot on the server (collection
-  health, outages, the analysis, every page rendered, memory, disk, log errors) and
-  copies it to `dump.txt`.
+- **Laptop:** `make fetch-dump` builds a diagnostic snapshot on the server (collection
+  health, outages, the updates, visits step by step, every page rendered, memory, disk, log
+  errors) and copies it to `dump.txt`: a minute or two. `make fetch-dump DEEP=1` adds the
+  checks of the data and the methods (how arrivals are timed, the predictions, stop names
+  and order): about ten minutes of heavy reading during which the site is slow for visitors,
+  so it is for after a change to the analysis.
 - **Google Analytics** is the site's traffic measure: the outside, standard one, the same your
   other sites can report to. Once, create a Google Analytics property for the site with a web
   data stream for its address, and put the stream's measurement id in the server's `.env`

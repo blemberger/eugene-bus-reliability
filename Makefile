@@ -88,15 +88,15 @@ fingerprint:      ## row counts and a hash of the realtime tables; run before an
 report:           ## what has been collected so far
 	python -m eugene_bus_reliability report
 
-dump:             ## everything needed to diagnose a problem, in dump.txt: pipeline, clocks, every app page; RAW=1 adds raw feed samples
+dump:             ## what is needed to diagnose a problem, in dump.txt: pipeline, clocks, every app page; DEEP=1 adds the checks of the data and methods (minutes of heavy reading), RAW=1 raw feed samples
 	@echo "collecting pipeline state, then rendering every app page (about a minute)..."
-	@python -m eugene_bus_reliability dump $(if $(RAW),--raw) > dump.txt 2>&1 || echo "!! dump exited with an error (details above)" >> dump.txt
+	@python -m eugene_bus_reliability dump $(if $(RAW),--raw) $(if $(DEEP),--deep) > dump.txt 2>&1 || echo "!! dump exited with an error (details above)" >> dump.txt
 	@python app/selfcheck.py >> dump.txt 2>&1 || echo "!! app self-check exited with an error (details above)" >> dump.txt
 	@echo "wrote $(CURDIR)/dump.txt ($$(wc -l < dump.txt) lines)"
 
 server-dump:      ## on the server (no venv there): the same dump, run inside the containers, plus memory, disk and log errors, into dump.txt
-	@echo "collecting pipeline state, then rendering every app page (a minute or two)..."
-	@{ docker compose exec -T poller python -m eugene_bus_reliability dump $(if $(RAW),--raw) || echo "!! dump exited with an error (details above)"; \
+	@echo "collecting pipeline state, then rendering every app page ($(if $(DEEP),about ten minutes; the site is slow for visitors meanwhile,a minute or two))..."
+	@{ docker compose exec -T poller python -m eugene_bus_reliability dump $(if $(RAW),--raw) $(if $(DEEP),--deep) || echo "!! dump exited with an error (details above)"; \
 	  echo; echo "== SERVER: load, memory, disk, containers"; uptime; free -h; df -h /; du -sh data/raw; docker system df; \
 	  docker compose --profile web ps; docker stats --no-stream; \
 	  echo; echo "== LOG LINES with ERROR/WARNING/Traceback/denied (last 300 lines of each service)"; \
@@ -104,6 +104,10 @@ server-dump:      ## on the server (no venv there): the same dump, run inside th
 	    | grep -E "ERROR|WARN|Traceback|denied|FATAL" | grep -vE "Done\. PASS=[0-9]+ WARN=0 ERROR=0" | tail -40; \
 	  echo "-- the site keeping its main pages ready (app/ready.py), latest lines:"; \
 	  docker compose --profile web logs --no-color --tail 2000 app | grep "keep-ready" | tail -3; \
+	  echo "-- kept results recomputed after each update (common.refresh_queries), latest lines:"; \
+	  docker compose --profile web logs --no-color --tail 2000 app | grep "query refresher" | tail -3; \
+	  echo "-- the site's files put where the web server hands them out (web_files.py), at the last start:"; \
+	  docker compose --profile web logs --no-color --tail 5000 app | grep "web files" | tail -1; \
 	  echo; echo "== VISITS, step by step (from the web server's log, newest last)"; \
 	  docker compose --profile web exec -T caddy sh -c 'tail -n 40000 /data/access.log' \
 	    | docker compose exec -T poller python -m eugene_bus_reliability loads || echo "!! the visits report failed"; \
@@ -165,15 +169,15 @@ visitors:         ## from the laptop: the visitor report, laid out like WordPres
 	@scp -q $(VPS_HOST):$(VPS_DIR)/visitors.html visitors.html
 	@echo; echo "charts: visitors.html here (on Windows: explorer.exe visitors.html)"
 
-deploy:           ## from the laptop: bring the server up to date with GitHub, apply migrations, restart what changed, delete replaced images and old build cache, then watch the first update on the new code (needs VPS_HOST in .env)
+deploy:           ## from the laptop: bring the server up to date with GitHub, apply migrations, have Caddy check its Caddyfile, restart what changed, delete replaced images and old build cache, then watch the first update on the new code (needs VPS_HOST in .env)
 	@test -n "$(VPS_HOST)" || { echo "add VPS_HOST=root@<server ip> to .env first"; exit 1; }
 	@test -z "$$(git status --porcelain)" || { echo "you have unsaved changes here: commit and push them first"; exit 1; }
 	@git fetch -q && test "$$(git rev-parse HEAD)" = "$$(git rev-parse @{u})" || { echo "this laptop and GitHub differ: git push (or git pull) first"; exit 1; }
-	ssh $(VPS_HOST) 'cd $(VPS_DIR) && git pull --ff-only && docker compose up -d --wait db && make migrate && docker compose --profile web up -d --build db poller scheduler app caddy && docker compose --profile web exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile && docker image prune -f && docker builder prune -f --filter until=24h && docker compose --profile web ps && echo && make -s server-wait-ready'
+	ssh $(VPS_HOST) 'cd $(VPS_DIR) && git pull --ff-only && docker compose up -d --wait db && make migrate && { docker compose --profile web run --rm --no-deps -T caddy caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile > /dev/null || { echo "STOPPED: Caddy does not accept the new Caddyfile (its message is above). Nothing was rebuilt or restarted: the site runs on as before."; exit 1; }; } && docker compose --profile web up -d --build db poller scheduler app caddy && docker compose --profile web restart caddy && docker image prune -f && docker builder prune -f --filter until=24h && docker compose --profile web ps && echo && make -s server-wait-ready'
 
-fetch-dump:       ## from the laptop: make the server's dump and copy it here as dump.txt (needs VPS_HOST in .env)
+fetch-dump:       ## from the laptop: make the server's dump and copy it here as dump.txt (needs VPS_HOST in .env); DEEP=1 adds the checks of the data and methods: about ten minutes, and the site is slow meanwhile
 	@test -n "$(VPS_HOST)" || { echo "add VPS_HOST=root@<server ip> to .env first"; exit 1; }
-	ssh $(VPS_HOST) 'cd $(VPS_DIR) && make server-dump'
+	ssh $(VPS_HOST) 'cd $(VPS_DIR) && make server-dump$(if $(DEEP), DEEP=1)'
 	scp -q $(VPS_HOST):$(VPS_DIR)/dump.txt dump.txt
 	@echo "copied the server's dump to $(CURDIR)/dump.txt ($$(wc -l < dump.txt) lines)"
 

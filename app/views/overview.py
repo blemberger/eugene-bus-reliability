@@ -18,6 +18,7 @@ from common import (
     q,
     require_db,
     require_marts,
+    scope_from_address,
     times_of_day_card,
     trend_card,
 )
@@ -35,6 +36,9 @@ require_marts()
 start, wt = page_filters()
 period = f"{day_label(wt)} since {fmt_date(start)}"
 
+# The route and stop the page's three charts are about: one choice, offered in each of them
+# and kept in the page's address by the first.
+scope_from_address()
 # Each card below is a section (common.section): it loads on its own, beside the others.
 # When are buses late: any route, any stop, with the headline numbers for that choice.
 times_of_day_card("ov", start, wt, period, headline=True, in_address=True)

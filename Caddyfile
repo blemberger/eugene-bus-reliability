@@ -13,6 +13,40 @@
 		root * /srv/site
 		file_server
 	}
+	# The site's own files (Streamlit's scripts, styles and fonts: about 125 on a first visit,
+	# the charts' script the largest) straight from disk, compressed beforehand. The app puts
+	# a copy where this server reads it each time it starts (eugene_bus_reliability/
+	# web_files.py). Asked of the app instead, each waits behind whatever page the app is
+	# drawing. A file that isn't there is still the app's to answer.
+	@files {
+		path /static/*
+		file {
+			root /srv/web
+		}
+	}
+	handle @files {
+		root * /srv/web
+		header Cache-Control "public, immutable, max-age=31536000"
+		file_server {
+			precompressed zstd gzip
+		}
+	}
+	# The page that loads them, the same file at every page's address, likewise: the menu
+	# and the loading screen are on screen before the app has been asked anything.
+	@page {
+		method GET HEAD
+		path / /map /stops /routes /route /accuracy /methods /arrivals /status
+		file {
+			root /srv/web
+			try_files /index.html
+		}
+	}
+	handle @page {
+		root * /srv/web
+		rewrite * /index.html
+		header Cache-Control no-cache
+		file_server
+	}
 	handle {
 		reverse_proxy app:8501
 	}

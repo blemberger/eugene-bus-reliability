@@ -189,10 +189,14 @@ def _release(conn: psycopg.Connection) -> None:
 # the 20 s limit on any one of them (sql/schema/030_roles.sql); the rest wait their turn here,
 # which doesn't count against that limit.
 _DB_SLOTS = threading.BoundedSemaphore(int(os.environ.get("DB_CONCURRENCY", "3")))
+# What the section being drawn has asked the database so far: [queries, seconds they took,
+# seconds waiting for a turn], for the line a slow redraw leaves in the log (_section).
+_ASKED: contextvars.ContextVar[list | None] = contextvars.ContextVar("_ASKED", default=None)
 
 
 def _run(sql: str, params: tuple = ()) -> pd.DataFrame:
     """Run one read-only query and return a DataFrame (no caching)."""
+    asked_at = time.monotonic()
     with _DB_SLOTS:
         t0 = time.monotonic()
         conn = _connection()
@@ -208,6 +212,11 @@ def _run(sql: str, params: tuple = ()) -> pd.DataFrame:
         _release(conn)
     df = readable_stop_names(pd.DataFrame(rows, columns=cols))
     seconds = time.monotonic() - t0
+    asked = _ASKED.get()
+    if asked is not None:
+        asked[0] += 1
+        asked[1] += seconds
+        asked[2] += t0 - asked_at
     QUERY_LOG.append((seconds, _query_label(sql)))
     del QUERY_LOG[:-500]
     if seconds > SLOW_QUERY_SECONDS:
@@ -499,28 +508,49 @@ _PLACED: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar
 # a few milliseconds; a section that is still queued behind the others when the time is up
 # simply arrives when it arrives, as before.
 PLACE_WAIT_S = 0.05
+# A section that redraws on its own (a route or stop chosen in it, or a live part's check)
+# and takes this long leaves a line in the log saying where the time went.
+SLOW_REDRAW_SECONDS = 2.0
+_SLOW_REDRAW_SAID: dict[str, float] = {}  # per section, when it last left that line
 
 
-def _section(func, run_every: str | None = None):
+def _section(func, run_every: str | None = None, key: str | None = None):
     """func as a fragment that loads beside the others on a page's first draw, counted in the
     PageRun it was started in. The page's script goes on to the next part once this one has
     its frame and placeholder on the page (or after PLACE_WAIT_S): the sections start a few
     milliseconds apart, and without the wait a card further down could arrive first, sit
-    where this one belongs for a few frames and then be pushed down by it."""
+    where this one belongs for a few frames and then be pushed down by it. key: a name by
+    which a control in another section can have this one drawn again (st.rerun)."""
 
     @functools.wraps(func)
     def body(*args, _run: PageRun | None = None, _placed: threading.Event | None = None, **kwargs):
         token = _PLACED.set(_placed)
+        alone = _run is None or _run.finished.is_set()  # not part of the page's own draw
+        asked = [0, 0.0, 0.0]
+        asked_token = _ASKED.set(asked)
+        t0 = time.monotonic()
         try:
             func(*args, **kwargs)
         finally:
+            _ASKED.reset(asked_token)
             _PLACED.reset(token)
             if _placed is not None:
                 _placed.set()
             if _run is not None:
                 _run.closed()  # (again when it redraws alone later: the run is long over)
+            seconds = time.monotonic() - t0
+            said = _SLOW_REDRAW_SAID.get(func.__name__, 0.0)
+            # (a live part checks every few seconds: one line a minute says enough)
+            if alone and seconds > SLOW_REDRAW_SECONDS and t0 - said > 60:
+                _SLOW_REDRAW_SAID[func.__name__] = t0
+                print(
+                    f"WARNING slow redraw {seconds:.1f} s: {func.__name__}: {asked[0]} queries "
+                    f"took {asked[1]:.1f} s, after {asked[2]:.1f} s waiting for a turn at the "
+                    f"database; the rest is the site's own work",
+                    flush=True,
+                )
 
-    fragment = st.fragment(body, run_every=run_every, parallel=True)
+    fragment = st.fragment(body, run_every=run_every, parallel=True, key=key)
 
     @functools.wraps(func)
     def start(*args, **kwargs):
@@ -535,16 +565,21 @@ def _section(func, run_every: str | None = None):
     return start
 
 
-def section(func):
+def section(func=None, *, key: str | None = None):
     """Decorator: a card (or other part of a page) that loads on its own. On the page's first
     draw it runs beside the others; after that it redraws alone when a control inside it
-    changes, and with the rest when the page's filters change."""
-    return _section(func)
+    changes, and with the rest when the page's filters change. With a key, a control in
+    another section can have it drawn again too (the cards that share the page's choice of
+    route and stop: scope_picker)."""
+    if func is None:
+        return functools.partial(_section, key=key)
+    return _section(func, key=key)
 
 
 def start_page_run() -> PageRun:
     """Called by streamlit_app.py before a page's script runs."""
     run = st.session_state["_page_run"] = PageRun()
+    st.session_state["_scope_cards"] = set()  # filled as the page's cards are drawn
     return run
 
 
@@ -555,6 +590,9 @@ def page_changed(page_key: tuple) -> None:
     if st.session_state.get("_drawn_page") != page_key:
         st.session_state["_drawn_page"] = page_key
         st.session_state["_drawn"] = set()
+        # and no route or stop has been chosen in its cards yet (scope_picker)
+        st.session_state.pop("_scope_route", None)
+        st.session_state.pop("_scope_stop", None)
 
 
 def warm_up() -> None:
@@ -1893,26 +1931,29 @@ def days_key(wt: str | None) -> str:
     return "dow" + wt[4:] if wt.startswith("dow:") else wt
 
 
-_LEVELS = {
-    "overall": "route_id is null and stop_id is null and hour_local is null",
-    "hour": "route_id is null and stop_id is null and hour_local is not null",
-    "route": "route_id is not null and hour_local is null",
-    "route_hour": "route_id is not null and hour_local is not null",
-    "stop": "stop_id is not null",
-}
-
-
 def lateness(start: date, wt: str | None, level: str) -> pd.DataFrame:
     """Rows of marts.mart_lateness for a page's filters at one level: overall, hour, route,
     route_hour or stop. Every scored arrival at every stop, against the timetable. Empty while
     the table is being created (the first analysis build after an update)."""
     if not q("select to_regclass('marts.mart_lateness') is not null as ok")["ok"][0]:
         return pd.DataFrame()
+    # Everything but the per-stop rows comes in one result (a few hundred rows: all routes
+    # together and each route, overall and by hour), and the level asked for is picked out
+    # here: once a page has been drawn, choosing a route asks the database nothing.
     df = q(
         f"select * from marts.mart_lateness where period = %s and days = %s "
-        f"and {_LEVELS[level]} order by route_id, stop_id, hour_local",
+        f"and stop_id is {'not null' if level == 'stop' else 'null'} "
+        "order by route_id, stop_id, hour_local",
         (period_key(start), days_key(wt)),
     )
+    if level != "stop":
+        by_route, by_hour = df["route_id"].notna(), df["hour_local"].notna()
+        df = df[
+            (by_route if level in ("route", "route_hour") else ~by_route)
+            & (by_hour if level in ("hour", "route_hour") else ~by_hour)
+        ].reset_index(drop=True)
+        if level in ("hour", "route_hour"):
+            df["hour_local"] = df["hour_local"].astype(int)
     for c in ("median_delay_s", "p10_delay_s", "p90_delay_s"):
         df[c] = df[c].astype(float)
     return df
@@ -2566,12 +2607,19 @@ def trend_chart(scope_where: dict, wt: str | None = None, start: date | None = N
     arrivals). scope_where: route_id, direction_id, stop_id (None = all); wt and start: the
     page's days and period, which it follows like everything else on the page."""
     conds, params = [], []
+    route = scope_where.get("route_id")
+    # Without a stop or a direction, every route together and each route come in one result
+    # (a row per route and day), and the route asked for is picked out here: choosing a
+    # route on a page that has been drawn asks the database nothing.
+    shared = scope_where.get("direction_id") is None and scope_where.get("stop_id") is None
     for col, flag in (
         ("route_id", "by_route"),
         ("direction_id", "by_direction"),
         ("stop_id", "by_stop"),
     ):
         v = scope_where.get(col)
+        if shared and col == "route_id":
+            continue
         if v is None:
             conds.append(f"not {flag}")
         else:
@@ -2585,12 +2633,18 @@ def trend_chart(scope_where: dict, wt: str | None = None, start: date | None = N
     )
     try:
         daily = q(
-            "select service_date as d, n, median_delay_s as median_delay, p10_delay_s as p10, "
-            "p90_delay_s as p90 "
+            f"select {'by_route, route_id, ' if shared else ''}service_date as d, n, "
+            "median_delay_s as median_delay, p10_delay_s as p10, p90_delay_s as p90 "
             f"from marts.mart_trend_daily where {' and '.join(conds)} and n >= 5 {day_clause} "
-            f"{'and ' + since_sql(start) if start else ''} order by 1",
+            f"{'and ' + since_sql(start) if start else ''} order by service_date",
             (*params, *day_params),
         )
+        if shared:
+            by_route = daily["by_route"].astype(bool)
+            keep = (
+                (by_route & (daily["route_id"].astype(str) == str(route))) if route else ~by_route
+            )
+            daily = daily[keep].drop(columns=["by_route", "route_id"]).reset_index(drop=True)
     except Exception:  # noqa: BLE001 — the table is being rebuilt
         daily = pd.DataFrame()
     if len(daily) < 2:
@@ -2851,24 +2905,46 @@ def place_join(route_id: str, direction: int, alias: str = "e") -> tuple[str, tu
     return sql, params
 
 
+def route_stops() -> pd.DataFrame:
+    """Every route's stops (both directions together), each route's in the order its stop
+    numbers run. One result for all routes: a route's own list is picked out of it
+    (stop_choices), so choosing a route asks the database nothing."""
+    return q(
+        f"""
+        select t.route_id, s.stop_id, s.stop_name, s.stop_code, min(st.stop_sequence) as seq
+        from gtfs.stop_times st
+        join gtfs.trips t on t.trip_id = st.trip_id and t.feed_version_id = st.feed_version_id
+        join gtfs.stops s on s.stop_id = st.stop_id and s.feed_version_id = st.feed_version_id
+        where st.feed_version_id = {current_fv()}
+        group by 1, 2, 3, 4 order by 1, 5, 3
+        """
+    )
+
+
 def stop_choices(route_id: str | None, direction: int | None) -> pd.DataFrame:
     """The stops a stop list offers: on one route in the order the bus reaches them (in one
     direction labelled '3. Olive & 11th'); else every stop, busiest first; labelled
     'Olive & 11th · #1234' unless numbered."""
     fv = current_fv()
     if route_id:
-        df = q(
-            f"""
-            select s.stop_id, s.stop_name, s.stop_code, min(st.stop_sequence) as seq
-            from gtfs.stop_times st
-            join gtfs.trips t on t.trip_id = st.trip_id and t.feed_version_id = st.feed_version_id
-            join gtfs.stops s on s.stop_id = st.stop_id and s.feed_version_id = st.feed_version_id
-            where st.feed_version_id = {fv} and t.route_id = %s
-              {"and t.direction_id = %s" if direction is not None else ""}
-            group by 1, 2, 3 order by 4, 2
-            """,
-            (route_id, *(() if direction is None else (direction,))),
-        )
+        if direction is None:
+            every = route_stops()
+            df = every[every["route_id"].astype(str) == str(route_id)]
+            df = df.drop(columns="route_id").reset_index(drop=True)
+        else:
+            df = q(
+                f"""
+                select s.stop_id, s.stop_name, s.stop_code, min(st.stop_sequence) as seq
+                from gtfs.stop_times st
+                join gtfs.trips t
+                  on t.trip_id = st.trip_id and t.feed_version_id = st.feed_version_id
+                join gtfs.stops s
+                  on s.stop_id = st.stop_id and s.feed_version_id = st.feed_version_id
+                where st.feed_version_id = {fv} and t.route_id = %s and t.direction_id = %s
+                group by 1, 2, 3 order by 4, 2
+                """,
+                (route_id, direction),
+            )
         df = readable_stop_names(df)
         if direction is not None:
             # in the order the bus reaches them, numbered by their place along the route as in
@@ -2915,20 +2991,51 @@ def stop_choices(route_id: str | None, direction: int | None) -> pd.DataFrame:
     return df
 
 
+def scope_from_address() -> None:
+    """For a page whose cards share one choice of route and stop (scope_picker) and keep it
+    in the page's address: called before the cards, so that a link or bookmark with a choice
+    (?route=, ?stop=) opens with it in every card, not only the one that writes it there."""
+    if "_scope_route" not in st.session_state:
+        st.session_state["_scope_route"] = st.query_params.get("route") or ALL_CHOICE
+    if "_scope_stop" not in st.session_state:
+        st.session_state["_scope_stop"] = st.query_params.get("stop") or ALL_CHOICE
+
+
+# The sections that offer the page's choice of route and stop, in the order pages have them.
+SCOPE_CARDS = ("times_of_day_card", "predictions_card", "trend_card")
+
+
+def _scope_chosen(widget: str, what: str, card: str) -> None:
+    """A route or a stop chosen in one of a page's cards is the page's choice: every card
+    that offers it is drawn again and shows it (their sections have keys: section()), the
+    one it was chosen in first."""
+    st.session_state[f"_scope_{what}"] = st.session_state.get(widget)
+    on_page = st.session_state.get("_scope_cards") or ()
+    cards = [card] + [c for c in SCOPE_CARDS if c in on_page and c != card]
+    if len(cards) > 1:
+        st.rerun(cards)
+
+
 def scope_picker(
     key: str,
     fixed_route: tuple[str, str] | None = None,
     fixed_stop: tuple[str, str] | None = None,
     direction: int | None = None,
     in_address: bool = False,
+    shared: str | None = None,
 ) -> Scope:
     """The one choice every chart of a route and/or stop offers, the same everywhere: the route
     buttons (All routes first), then a stop list you can type into (All stops first), each
     showing one thing at a time. On a route's report card (fixed_route: (route_id, name)) only
     the stop list, along the route in `direction`; on a stop's (fixed_stop: (stop_id, name))
     only the routes that serve it. in_address: the choice is kept in the page's address
-    (?route=, ?stop=), so it can be bookmarked and shared."""
+    (?route=, ?stop=), so it can be bookmarked and shared. shared (the key of the section
+    the card is drawn in): the choice is the page's, as its period and days are. The page's
+    other cards offer the same buttons and list, all showing the same choice, and one made
+    in any of them changes them all."""
     fv = current_fv()
+    if shared:
+        st.session_state.setdefault("_scope_cards", set()).add(shared)
     route_id = route_name = None
     long_name = ""
     if fixed_route:
@@ -2949,12 +3056,19 @@ def scope_picker(
             routes = routes_by_service()
         # offered even where one route serves the stop: "All routes here" and that route then
         # show the same, but the choice looks the same on every page and says what is shown
+        rkey = f"{key}_route"
+        if shared and "_scope_route" in st.session_state:  # chosen on this page, in any card
+            st.session_state[rkey] = st.session_state["_scope_route"]
         route_id = route_picker(
             routes,
-            key=f"{key}_route",
+            key=rkey,
             all_label="All routes here" if fixed_stop else "All routes",
             query_param="route" if in_address else None,
+            on_change=_scope_chosen if shared else None,
+            args=(rkey, "route", shared) if shared else None,
         )
+        if not route_id and not fixed_stop:
+            route_stops()  # asked for now: a route chosen next finds its stop list there
         if route_id:
             row = routes[routes["route_id"].astype(str) == str(route_id)].iloc[0]
             route_name = str(row["route_short_name"])
@@ -2968,11 +3082,15 @@ def scope_picker(
         name_of = dict(zip(stops["stop_id"].astype(str), stops["stop_name"], strict=False))
         options = [ALL_CHOICE, *label_of]
         skey = f"{key}_stop"
-        if skey not in st.session_state and in_address:
+        if shared and "_scope_stop" in st.session_state:  # chosen on this page, in any card
+            st.session_state[skey] = st.session_state["_scope_stop"]
+        elif skey not in st.session_state and in_address:
             wanted = st.query_params.get("stop")
             st.session_state[skey] = wanted if wanted in label_of else ALL_CHOICE
         if st.session_state.get(skey) not in options:  # not on the newly chosen route
             st.session_state[skey] = ALL_CHOICE
+            if shared:
+                st.session_state["_scope_stop"] = ALL_CHOICE
         everywhere = (
             "All stops on this route"
             if fixed_route
@@ -2983,6 +3101,8 @@ def scope_picker(
             options,
             format_func=lambda s: everywhere if s == ALL_CHOICE else label_of[s],
             key=skey,
+            on_change=_scope_chosen if shared else None,
+            args=(skey, "stop", shared) if shared else None,
         )
         if picked != ALL_CHOICE:
             stop_id, stop_name = picked, name_of[picked]
@@ -3051,7 +3171,9 @@ def scope_room(fixed_route, fixed_stop) -> int:
     return buttons + (0 if fixed_stop else 91)
 
 
-@section
+# The three cards below are about one choice of route and stop, and a page that has them has
+# all three: the choice is the page's (scope_picker, shared), so their sections have keys.
+@section(key="times_of_day_card")
 def times_of_day_card(
     key: str,
     start: date,
@@ -3077,7 +3199,9 @@ def times_of_day_card(
         ),
     ):
         title = st.container()
-        scope = scope_picker(key, fixed_route, fixed_stop, direction, in_address)
+        scope = scope_picker(
+            key, fixed_route, fixed_stop, direction, in_address, shared="times_of_day_card"
+        )
         title.subheader(
             lateness_title(scope),
             help=LATENESS_CHART_NOTE + f" {period[0].upper() + period[1:]}{help_extra}.",
@@ -3103,7 +3227,7 @@ def times_of_day_card(
             show_chart(fig)
 
 
-@section
+@section(key="trend_card")
 def trend_card(
     key: str,
     fixed_route: tuple[str, str] | None = None,
@@ -3114,7 +3238,7 @@ def trend_card(
     """'Lateness over time …': the typical bus over time for one choice of route and stop."""
     with card(key), loading(key, TREND_HEIGHT + scope_room(fixed_route, fixed_stop)):
         title = st.container()
-        scope = scope_picker(key, fixed_route, fixed_stop, direction)
+        scope = scope_picker(key, fixed_route, fixed_stop, direction, shared="trend_card")
         title.subheader(
             f"Lateness over time{scope.suffix()}{days_suffix()}",
             help=TREND_HELP + help_extra,
@@ -3158,7 +3282,7 @@ def prediction_scope_rows(
         return pd.DataFrame()
 
 
-@section
+@section(key="predictions_card")
 def predictions_card(
     key: str,
     start: date,
@@ -3174,7 +3298,7 @@ def predictions_card(
     how many minutes away it said, and the printed timetable on the same arrivals."""
     with card(key), loading(key, PREDICTIONS_HEIGHT + scope_room(fixed_route, fixed_stop)):
         title = st.container()
-        scope = scope_picker(key, fixed_route, fixed_stop, direction)
+        scope = scope_picker(key, fixed_route, fixed_stop, direction, shared="predictions_card")
         title.subheader(
             f"Prediction accuracy{scope.suffix()}{days_suffix()}",
             # links from the Predictions page's tables open a report card here (#predictions)
@@ -3581,7 +3705,30 @@ def today_lateness(
     group_by_route: bool = False, route_id=None, stop_id=None, direction: int | None = None
 ) -> pd.DataFrame:
     """Lateness against the timetable so far today (as of the latest analysis build), overall or
-    per route, optionally for one route (in one direction) and/or stop."""
+    per route, optionally for one route (in one direction) and/or stop. A row per route with
+    group_by_route; else one row, or none where nothing has been measured today."""
+    if not stop_id and direction is None:
+        # every route together and each route, in one result: choosing a route on a page
+        # that has been drawn asks the database nothing
+        df = q(
+            f"""
+            select route_id, grouping(route_id) = 0 as one_route, count(*) as n,
+                   percentile_cont(0.5) within group (order by delay_s) as median_delay_s
+            from marts.fct_stop_events
+            where status is not null and service_date = {SERVICE_TODAY_SQL}
+            group by grouping sets ((), (route_id))
+            """
+        )
+        df["median_delay_s"] = df["median_delay_s"].astype(float)
+        one_route = df["one_route"].astype(bool)
+        if group_by_route:
+            keep = one_route
+        elif route_id:
+            keep = one_route & (df["route_id"].astype(str) == str(route_id))
+        else:
+            keep = ~one_route
+        df = df[keep].drop(columns="one_route").reset_index(drop=True)
+        return df if group_by_route else df.drop(columns="route_id")
     where, args = "", []
     if route_id:
         where += " and route_id = %s"
@@ -3592,14 +3739,12 @@ def today_lateness(
     if direction is not None:
         where += " and direction_id = %s"
         args.append(direction)
-    group = "route_id," if group_by_route else ""
     df = q(
         f"""
-        select {group} count(*) as n,
+        select count(*) as n,
                percentile_cont(0.5) within group (order by delay_s) as median_delay_s
         from marts.fct_stop_events
         where status is not null and service_date = {SERVICE_TODAY_SQL} {where}
-        {"group by route_id" if group_by_route else ""}
         """,
         tuple(args),
     )
@@ -3626,12 +3771,15 @@ def route_picker(
     key: str,
     all_label: str | None = "All routes",
     query_param: str | None = "route",
+    on_change=None,
+    args: tuple | None = None,
 ) -> str | None:
     """A row of route buttons ('All routes' first, then every route by number, all alike);
     returns the chosen route_id, or None for all routes.
 
     `routes` needs route_id and route_short_name. The choice is kept in the page's address
-    (?route=...) so it can be bookmarked and shared. No label: the buttons say what they are."""
+    (?route=...) so it can be bookmarked and shared. No label: the buttons say what they are.
+    on_change, args: called when the visitor chooses, as for any Streamlit control."""
     names = routes.sort_values(
         "route_short_name", key=lambda c: c.astype(str).map(lambda v: (len(v), v))
     )
@@ -3652,6 +3800,8 @@ def route_picker(
             key=key,
             required=True,  # clicking the selected button keeps it selected
             label_visibility="collapsed",
+            on_change=on_change,
+            args=args,
         )
     if choice in ids:
         if query_param:
