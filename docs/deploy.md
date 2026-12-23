@@ -124,9 +124,11 @@ only, and their prediction errors are kept as monthly counts.
 - **What visitors' browsers showed.** Each page view reports itself once
   (`app/static/seen.js`, in the page; `/seen` in the `Caddyfile`): when its title was on
   screen and when every section had its content, or that 30 s passed or the visitor left
-  first, and any section left empty, error box or file that failed to load. The dump lists
-  them under "WHAT VISITORS' BROWSERS SHOWED", problems first. The page's address and times
-  only; no cookie, nothing about the visitor.
+  first, and any section left empty or with its content there but not visible, error box or
+  file that failed to load. The dump lists them under "WHAT VISITORS' BROWSERS SHOWED",
+  problems first, each with the browser it came from (Firefox 146, Chrome 143, ...) and a
+  count of reports and problems per browser: a page one browser draws right, another can
+  leave blank. The page's address and times only; no cookie, nothing about the visitor.
 - **The site checks its own main pages** each time it starts and every six hours
   (`app/ready.py`): it draws the seven pages in the menu on the real data, and a page with an
   error box is named in its log line. `make deploy` ends with that line (`PAGES: ok ...`).

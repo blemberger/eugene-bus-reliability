@@ -1,7 +1,7 @@
 import io
 import json
 
-from eugene_bus_reliability.loads import problem, requests, seen, seen_text, visits
+from eugene_bus_reliability.loads import browser, problem, requests, seen, seen_text, visits
 
 T0 = 1_797_000_000.0
 
@@ -62,6 +62,8 @@ def test_what_counts_as_a_problem():
     assert problem(one("/route", "left", 0, a=9000, n=6, w=0)) == ""
     assert "the loading screen still up" in problem(one("/", "left", 0, a=9000, c=1))
     assert "EMPTY SECTION: stops_find" in problem(one("/stops", "done", 0, a=900, e="stops_find"))
+    hidden = one("/", "done", 0, a=900, n=5, h="ov_routes,ov_stops")
+    assert "CONTENT THERE BUT NOT VISIBLE: ov_routes, ov_stops" in problem(hidden)
     assert "1 ERROR BOX" in problem(one("/stops", "done", 0, a=900, x=1))
     assert "2 of the site's FILES FAILED" in problem(one("/", "done", 0, a=900, s=2))
     # a script error alone is noted in the list, not counted as a problem
@@ -85,6 +87,45 @@ def test_the_text_puts_problems_first_and_leaves_bots_out():
     assert "tab in the background (times don't count)" in text
     assert "PROBLEMS: none" in seen_text(seen(read(report("/", "done", 1, a=2000, n=5))))
     assert "(no reports in this part of the log)" in seen_text([])
+
+
+FIREFOX = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0"
+CHROME = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/143.0.0.0 Safari/537.36"
+)
+EDGE = CHROME + " Edg/143.0.0.0"
+SAFARI = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) "
+    "Version/26.1 Safari/605.1.15"
+)
+IPHONE = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1"
+)
+
+
+def test_each_report_says_which_browser_it_came_from():
+    assert [browser(ua) for ua in (FIREFOX, CHROME, EDGE, SAFARI, IPHONE, "curl/8")] == [
+        "Firefox 146",
+        "Chrome 143",
+        "Edge 143",
+        "Safari 26",
+        "Safari 26",
+        "",
+    ]
+    hidden = report("/", "done", 1, a=2000, n=5, h="ov_routes")
+    by_browser = read(
+        line("/", ua=FIREFOX),
+        hidden.replace("Mozilla/5.0", FIREFOX),
+        report("/", "done", 2, a=1500, n=5).replace("Mozilla/5.0", CHROME),
+        report("/", "done", 3, a=1500, n=5).replace("Mozilla/5.0", IPHONE),
+    )
+    text = seen_text(seen(by_browser))
+    assert "| / | computer (Firefox 146) | loaded the site | CONTENT THERE BUT NOT VISIBLE" in text
+    assert "by browser (reports, with a problem): Chrome 143: 1, 0; Firefox 146: 1, 1" in text
+    assert "| / | phone (Safari 26) | loaded the site |" in text
+    assert visits(by_browser)[0]["browser"] == "Firefox 146"
 
 
 def test_a_malformed_report_is_read_as_far_as_it_goes():

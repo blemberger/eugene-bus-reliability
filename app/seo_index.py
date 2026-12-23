@@ -9,6 +9,9 @@ What is set here:
   first elements, which showed in Streamlit's default look until then);
 - a loading shell: the site's header and the outline of a page, shown the moment the HTML
   arrives and kept on top until the app has drawn the real header and the page's title;
+- the site's own scripts, running before Streamlit's: which of a loading section's
+  placeholder and content shows (static/hold.js), links between pages and the countdown
+  (static/site.js), and the report of what the browser showed (static/seen.js);
 - early downloads of the code the pages need (the chart code, the largest file of the site at
   about 1.3 MB compressed, then the map and table code), which Streamlit would fetch only
   when a page first draws a chart, a map or a table.
@@ -165,7 +168,14 @@ def shell() -> str:
         '<main><div class="t b"></div><p>Loading the latest data&hellip; '
         # a plain link a crawler can follow to the report pages (static_site.py)
         '<a href="/reports/">Every route and stop on one page</a></p>'
-        f"{cards}</main></div><script>{SHELL_JS}</script>"
+        f"{cards}</main></div>"
+        # which of a section's placeholder and content shows (static/hold.js): in the page so
+        # it is running before the first section arrives
+        f"<script>{(APP_STATIC / 'hold.js').read_text()}</script>"
+        f"<script>{SHELL_JS}</script>"
+        # links between the site's pages, and the countdown (static/site.js): in the page so
+        # it sees every change Streamlit makes to the address, from the first
+        f"<script>{(APP_STATIC / 'site.js').read_text()}</script>"
         # what this browser showed, reported once per page view (static/seen.js)
         f"<script>{(APP_STATIC / 'seen.js').read_text()}</script>"
     )

@@ -63,31 +63,38 @@ header [data-testid='stToolbar'] > div {
 [class*='st-key-wait_'], [class*='st-key-rest_'] { opacity: var(--ebw-late, 1); }
 /* A part still waiting after a second says so, and after six seconds why: a pale box alone
    read as an empty section. In the middle of the box, or 150 px down a tall one, so it is on
-   the screen. (wait_ only: rest_ stands in for a moment at most.) */
-[class*='st-key-wait_'] { position: relative; }
-[class*='st-key-wait_']::before, [class*='st-key-wait_']::after {
+   the screen. (rest_ stands in while the browser fetches code, usually for a moment; on a
+   slow connection it says "Loading" too, and nothing about numbers being worked out.) */
+[class*='st-key-wait_'], [class*='st-key-rest_'] { position: relative; }
+[class*='st-key-wait_']::before, [class*='st-key-wait_']::after, [class*='st-key-rest_']::before {
   position: absolute; left: 12px; right: 12px; top: min(50%, 150px); transform: translateY(-50%);
   text-align: center; color: #4a5565; font-size: 0.95rem; font-weight: 500; line-height: 1.35;
   pointer-events: none; opacity: 0;
 }
 [class*='st-key-wait_']::before { content: 'Loading\2026'; animation: ebw-says 5.1s linear 0.9s both; }
+[class*='st-key-rest_']::before { content: 'Loading\2026'; animation: ebw-says-on 0.3s ease 0.9s both; }
 [class*='st-key-wait_']::after {
   content: 'Still loading: these numbers are being worked out right now.';
   animation: ebw-says-on 0.3s ease 6s both;
 }
 @keyframes ebw-says { 0%, 100% { opacity: 0; } 5%, 95% { opacity: 1; } }
 @keyframes ebw-says-on { to { opacity: 1; } }
-/* While the block runs, the content is out of sight as far as it has come: the part shows
-   the placeholder, then all of itself. (Opacity too: a control's label sets its own
-   visibility.) */
-[class*='st-key-hold_']:has(> * > [class*='st-key-wait_']) > * > [class*='st-key-body_'] { visibility: hidden; opacity: 0; pointer-events: none; }
-/* After the block the placeholder is out of the layout, unless Streamlit is still fetching the
-   code that draws something in the content and shows a thin bar of its own (stSkeleton) for
-   it, in a box that will change height when the real thing arrives (height='auto': a number
-   tile, a table): then the placeholder stays and the content waits out of sight. */
+/* Which of the two shows is marked on the part by static/hold.js (data-ebw), not worked out
+   here with :has(): Firefox doesn't always apply such a rule again when the placeholder is
+   taken out, and content that had arrived a moment before stayed hidden for good. A part
+   with no mark shows its content.
+   wait: while the block runs, the content is out of sight as far as it has come; the part
+   shows the placeholder, then all of itself. (Opacity too: a control's label sets its own
+   visibility.)
+   rest: after the block the placeholder is out of the layout, unless Streamlit is still
+   fetching the code that draws something in the content and shows a thin bar of its own
+   (stSkeleton) for it, in a box that will change height when the real thing arrives
+   (height='auto': a number tile, a table): then the placeholder stays and the content waits
+   out of sight. */
+[class*='st-key-hold_'][data-ebw='wait'] > * > [class*='st-key-body_'],
+[class*='st-key-hold_'][data-ebw='rest'] > * > [class*='st-key-body_'] { visibility: hidden; opacity: 0; pointer-events: none; }
 [class*='st-key-rest_'] { display: none !important; }
-[class*='st-key-hold_']:has(> * > [class*='st-key-body_'] [data-testid='stElementContainer'][height='auto'] > [data-testid='stSkeleton']) > * > [class*='st-key-rest_'] { display: flex !important; }
-[class*='st-key-hold_']:has(> * > [class*='st-key-rest_']) > * > [class*='st-key-body_']:has([data-testid='stElementContainer'][height='auto'] > [data-testid='stSkeleton']) { visibility: hidden; opacity: 0; pointer-events: none; }
+[class*='st-key-hold_'][data-ebw='rest'] > * > [class*='st-key-rest_'] { display: flex !important; }
 /* A chart whose code is still being fetched already has its box at full height: the content
    around it doesn't wait for it, and Streamlit's bar fills the box until the chart is drawn. */
 [data-testid='stElementContainer']:not([height='auto']) > [data-testid='stSkeleton'] { height: 100% !important; border-radius: 10px; }

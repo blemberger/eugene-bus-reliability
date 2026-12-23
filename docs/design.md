@@ -126,7 +126,16 @@ Plan, in order of when it bites:
   updates runs in the browser (`app/static/site.js`).
 - **Links between pages don't reload the site.** A link in a table or a card is followed the
   way Streamlit follows the browser's Back button (`site.js`), about a second faster than
-  loading the app again.
+  loading the app again. One case is followed the ordinary way: Streamlit, told of a new
+  address like that, asks the server for the page with the parameters it holds (those of the
+  address the site was loaded at, or the last the server wrote), not the link's own. From a
+  route's page opened directly, a link to a stop showed the list of stops; from the Overview
+  with "Last 7 days" chosen, a link to one route opened the first in the list. `site.js`
+  reads what Streamlit holds off its changes to the address and loads the page afresh when
+  the link's route or stop differs from it; the chosen period and days go along in the
+  address either way. The server writes a parameter only when it changes
+  (`common.address_param`), so a visit that began at a plain address keeps the fast way
+  until a route or stop is chosen on a page.
 - **The first visit.** Streamlit's front end is about 2 MB compressed before the first
   chart (3.5 MB with the map and table code fetched after it), cached by the browser for a
   year. `app/seo_index.py` puts a loading shell in the HTML (the header and empty cards,
@@ -140,6 +149,16 @@ Plan, in order of when it bites:
   six "Still loading: these numbers are being worked out right now" (`static/site.css`). A
   route's or stop's page nobody has opened in a day asks the database for everything, 1 to
   3 s and more during a build, and a row of pale boxes read as a blank page.
+- **Which of placeholder and content shows is marked by a script, not worked out in CSS.**
+  `static/hold.js` marks each section (`data-ebw`: wait, rest, show) after every change to
+  the page, before the browser draws it, and the styles hide the other; a section with no
+  mark shows its content. The styles did it alone with `:has()` until Firefox turned out not
+  to apply such a rule again when the placeholder is taken out of the page: content that had
+  arrived a moment before the placeholder left stayed invisible for good (12 of the 28
+  sections on the six main pages in a test, on a page that reported itself complete), while
+  Chrome drew the same page correctly. Every change to the page's styles or scripts is
+  checked in both engines; the browsers' own reports (`static/seen.js`) say which browser
+  each came from and name any section whose content is there but can't be seen.
 - **A route's page, one direction: the predictions are added up beforehand**
   (`mart_prediction_direction_daily`). Adding up the per-stop rows when the page was asked
   for was its slowest question (1 s; 6 s for EmX). Lateness by hour and by stop for one

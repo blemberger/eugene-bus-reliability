@@ -9,13 +9,15 @@ spent its time. `make server-dump` pipes the newest part of the access log into 
 The second report is what the browsers themselves say they showed. Each page view sends one
 line to /seen (app/static/seen.js, in the page): when its title was on screen, when every
 section had its content, whether the visitor left or 30 s passed before that, and any section
-left empty, error box or file that failed to load. Nothing on the server can see that: a
-page the server drew in half a second can stand empty in the browser for ten.
+left empty or out of sight, error box or file that failed to load. Nothing on the server can
+see that: a page the server drew in half a second can stand empty in the browser for ten, and
+one browser can show a page another leaves blank, so each line says which browser it was.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import statistics
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
@@ -35,6 +37,32 @@ SHOWN = 20
 # waited for it to be listed with the problems
 SEEN_SHOWN = 30
 LEFT_WAITING_S = 4.0
+# A browser's family and main version, from the name it sends. The first that matches: Edge
+# and Opera also call themselves Chrome, and every one of them Safari. On an iPhone or iPad
+# all of them draw pages with Safari's engine, whatever their name.
+BROWSERS = (
+    ("Firefox for iOS", re.compile(r"FxiOS/(\d+)")),
+    ("Chrome for iOS", re.compile(r"CriOS/(\d+)")),
+    ("Edge", re.compile(r"Edg(?:e|A|iOS)?/(\d+)")),
+    ("Opera", re.compile(r"OPR/(\d+)")),
+    ("Samsung Internet", re.compile(r"SamsungBrowser/(\d+)")),
+    ("Firefox", re.compile(r"Firefox/(\d+)")),
+    ("Chrome", re.compile(r"Chrome/(\d+)")),
+    ("Safari", re.compile(r"Version/(\d+)\S* (?:Mobile/\S+ )?Safari/")),
+)
+
+
+def browser(ua: str) -> str:
+    """'Firefox 146', 'Safari 26', ...; '' for a name that is none of the known ones."""
+    for name, pattern in BROWSERS:
+        found = pattern.search(ua)
+        if found:
+            return f"{name} {found.group(1)}"
+    return ""
+
+
+def device(v: dict) -> str:
+    return ("phone" if v["phone"] else "computer") + (f" ({v['browser']})" if v["browser"] else "")
 
 
 def requests(stream: TextIO, bots: bool = False) -> dict[tuple, list[dict]]:
@@ -65,6 +93,7 @@ def requests(stream: TextIO, bots: bool = False) -> dict[tuple, list[dict]]:
                 "status": entry.get("status"),
                 "size": int(entry.get("size") or 0),
                 "phone": "Mobi" in ua or "Android" in ua,
+                "browser": browser(ua),
             }
         )
     return by_browser
@@ -97,6 +126,7 @@ def visits(by_browser: dict[tuple, list[dict]]) -> list[dict]:
                     "at": page["start"],
                     "path": page["path"],
                     "phone": page["phone"],
+                    "browser": page["browser"],
                     "files": len(files),
                     "mb": sum(r["size"] for r in files) / 1e6,
                     "connected_s": connected["start"] - page["start"] if connected else None,
@@ -128,6 +158,7 @@ def seen(by_browser: dict[tuple, list[dict]]) -> list[dict]:
                     "at": r["end"],
                     "page": (said.get("p") or "?")[:60],
                     "phone": r["phone"],
+                    "browser": r["browser"],
                     "loaded": said.get("k") == "load",  # the site was loaded; else a link in it
                     "why": said.get("r") or "?",  # done, slow (30 s passed), late, left
                     "title_s": number("t") / 1000,
@@ -136,6 +167,8 @@ def seen(by_browser: dict[tuple, list[dict]]) -> list[dict]:
                     "sections": number("n"),
                     "waiting": number("w"),
                     "empty": [e for e in (said.get("e") or "").split(",") if e][:6],
+                    # its content is in the page and takes up its room, but can't be seen
+                    "hidden": [e for e in (said.get("h") or "").split(",") if e][:6],
                     "error_boxes": number("x"),
                     "files_failed": number("s"),
                     "script_errors": number("j"),
@@ -160,6 +193,8 @@ def problem(v: dict) -> str:
         parts.append(f"the visitor LEFT after {v['all_s']:.1f} s: {still}")
     if v["empty"]:
         parts.append("EMPTY SECTION: " + ", ".join(v["empty"]))
+    if v["hidden"]:
+        parts.append("CONTENT THERE BUT NOT VISIBLE: " + ", ".join(v["hidden"]))
     if v["error_boxes"]:
         parts.append(f"{v['error_boxes']} ERROR BOX(ES) on the page")
     if v["files_failed"]:
@@ -173,7 +208,7 @@ def seen_text(rows: list[dict]) -> str:
 
     def who(v: dict) -> str:
         return (
-            f"{when(v)} | {v['page']} | {'phone' if v['phone'] else 'computer'} | "
+            f"{when(v)} | {v['page']} | {device(v)} | "
             f"{'loaded the site' if v['loaded'] else 'link in the site'}"
         )
 
@@ -188,6 +223,14 @@ def seen_text(rows: list[dict]) -> str:
     bad = [(v, what) for v, what in bad if what]
     done = [v for v in rows if v["why"] == "done" and not v["background"]]
     lines.append(f"{len(rows)} reports since {when(rows[0])}; {len(bad)} with a problem.")
+    by_name: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    for v, what in [(v, problem(v)) for v in rows]:
+        by_name[v["browser"] or "other"][0] += 1
+        by_name[v["browser"] or "other"][1] += bool(what)
+    lines.append(
+        "  by browser (reports, with a problem): "
+        + "; ".join(f"{name}: {n}, {b}" for name, (n, b) in sorted(by_name.items()))
+    )
     for label, some in (
         ("loaded the site", [v for v in done if v["loaded"]]),
         ("link in the site", [v for v in done if not v["loaded"]]),
@@ -203,7 +246,9 @@ def seen_text(rows: list[dict]) -> str:
         lines.append("PROBLEMS, newest last:")
         lines += [f"{who(v)} | {what}" for v, what in bad[-SEEN_SHOWN:]]
     else:
-        lines.append("PROBLEMS: none (no empty section, error box, failed file or long wait).")
+        lines.append(
+            "PROBLEMS: none (no empty or hidden section, error box, failed file or long wait)."
+        )
     lines.append("THE LATEST, newest last (seconds until: title | first section | all sections):")
     lines.append("when | page | device | arrived by | title | first | all | note")
     for v in rows[-SEEN_SHOWN:]:
@@ -264,7 +309,7 @@ def text(rows: list[dict]) -> str:
             ready = max(v["connected_s"] + v["drawn_s"], v["chart_code_s"] or 0)
         when = datetime.fromtimestamp(v["at"], tz=LOCAL_TZ).strftime("%b %d %H:%M:%S")
         lines.append(
-            f"{when} | {v['path']} | {'phone' if v['phone'] else 'computer'} | {v['files']} | "
+            f"{when} | {v['path']} | {device(v)} | {v['files']} | "
             f"{v['mb']:.1f} | {s(v['connected_s'])} | {s(v['chart_code_s'])} | "
             f"{s(v['chart_code_took_s'])} | {s(v['drawn_s'])} | {s(ready)}"
         )

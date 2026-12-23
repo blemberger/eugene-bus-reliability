@@ -21,12 +21,17 @@ st.set_page_config(
     page_title="Eugene Bus Watch", page_icon=str(STATIC / "favicon.svg"), layout="wide"
 )
 
-# The site's look (static/site.css) and the two things it does in the browser (static/site.js:
+# The site's look (static/site.css) and the things it does in the browser (static/site.js:
 # following links between its pages without loading the site again, and the countdown to LTD's
-# next update). On the server the page already carries the styles (seo_index.py); sent from
-# here alone they arrived a moment after the first elements were drawn.
+# next update; static/hold.js: which of a loading section's placeholder and content shows).
+# On the server the page already carries all three (seo_index.py); sent from here alone they
+# arrived a moment after the first elements were drawn. Each script runs once, however often
+# it is sent.
 st.html(STATIC / "site.css")
-st.html(f"<script>{(STATIC / 'site.js').read_text()}</script>", unsafe_allow_javascript=True)
+st.html(
+    f"<script>{(STATIC / 'hold.js').read_text()}\n{(STATIC / 'site.js').read_text()}</script>",
+    unsafe_allow_javascript=True,
+)
 
 pages = [
     st.Page("views/overview.py", title="Overview", default=True),

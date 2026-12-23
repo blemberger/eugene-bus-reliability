@@ -637,8 +637,10 @@ def loading(key: str, height: int):
     the first time a kind of element is drawn after the site has loaded (a chart, a number
     tile, a table), Streamlit fetches the code for it and shows a thin grey bar of its own
     meanwhile, and without the placeholder the part shrank to that bar and grew back. The
-    styles bring it back for exactly that moment. Both are in the same slots on every draw,
-    because Streamlit matches a redraw to what is on the page by position."""
+    styles bring it back for exactly that moment. Which of the two shows is marked on the
+    part by static/hold.js, in the browser; a part with no mark shows its content. Both are
+    in the same slots on every draw, because Streamlit matches a redraw to what is on the
+    page by position."""
     drawn = st.session_state.setdefault("_drawn", set())
     first = key not in drawn
     with st.container(key=f"hold_{key}"):
@@ -1658,6 +1660,20 @@ DEFAULT_PERIOD = "30d"  # long enough that one odd day doesn't dominate, recent 
 # follow timetable changes
 
 
+def address_param(param: str, value: str | None) -> None:
+    """Keep ?param=value in the page's address (None or '': take it out), so the page can be
+    bookmarked and shared as it stands. Written only when it changes: each write makes
+    Streamlit, in the browser, hold on to the parameters as written and send those, not the
+    new address's own, when a link of the site is followed in place (static/site.js). Written
+    on every run, a page with any choice made on it sent every link from it to the wrong
+    route or stop."""
+    if value:
+        if st.query_params.get(param) != value:
+            st.query_params[param] = value
+    elif param in st.query_params:
+        del st.query_params[param]
+
+
 def page_filters() -> tuple[date, str | None]:
     """The period and days the page's numbers cover: (start_date, day filter), where the day
     filter is None, 'weekday', 'saturday', 'sunday', or 'dow:N' for one weekday (1 = Monday).
@@ -1697,10 +1713,7 @@ def page_filters() -> tuple[date, str | None]:
         ("days", day, "all"),
         ("weekday", one if wt and wt.startswith("dow:") else None, None),
     ):
-        if value and value != default:
-            st.query_params[param] = value
-        else:
-            st.query_params.pop(param, None)
+        address_param(param, value if value != default else None)
     return start, wt
 
 
@@ -3116,10 +3129,7 @@ def scope_picker(
         if picked != ALL_CHOICE:
             stop_id, stop_name = picked, name_of[picked]
         if in_address:
-            if stop_id:
-                st.query_params["stop"] = stop_id
-            else:
-                st.query_params.pop("stop", None)
+            address_param("stop", stop_id)
     return Scope(route_id, route_name, stop_id, stop_name, long_name)
 
 
@@ -3823,10 +3833,10 @@ def route_picker(
         )
     if choice in ids:
         if query_param:
-            st.query_params[query_param] = choice
+            address_param(query_param, choice)
         return choice
     if query_param:
-        st.query_params.pop(query_param, None)
+        address_param(query_param, None)
     return None if all_label else ids[0]
 
 

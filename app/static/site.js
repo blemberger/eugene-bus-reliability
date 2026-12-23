@@ -1,5 +1,7 @@
-// Eugene Bus Watch: the two things the site does in the browser, loaded once by
-// streamlit_app.py (the guard below makes loading it again harmless).
+// Eugene Bus Watch: the two things the site does in the browser. In the page itself
+// (app/seo_index.py), so it runs from the first moment, and sent by the app as well
+// (streamlit_app.py), for a page loaded without that file; the guard below makes the second
+// harmless.
 (function () {
   if (window.ebwSite) return;
   window.ebwSite = true;
@@ -16,11 +18,50 @@
     return app ? app.getAttribute('data-test-script-state') : null;
   }
 
+  // Told of a new address this way, Streamlit asks the server for the page with the
+  // parameters it holds, if it holds any, and not with the new address's own: those of the
+  // address the site was loaded at (a route's or a stop's page, a link with a period), or
+  // those the server last wrote into the address (a period or a route chosen on the page).
+  // From such a page the link to one route opened another, or the list. Every write goes
+  // through history.pushState, as does Streamlit's own change of page (which leaves it
+  // holding none), so what it holds can be read there: `held`, '' when it reads the address.
+  // (The server writes a parameter only when it changes: common.address_param.)
+  let held = location.search.slice(1);
+  let ours = false;
+  const pushState = history.pushState;
+  history.pushState = function (state, title, url) {
+    if (!ours && url != null) {
+      try { held = new URL(url, location.href).search.slice(1); } catch (_) { /* as it was */ }
+    }
+    return pushState.apply(this, arguments);
+  };
+  // The visitor's choice of period and days (common.page_filters). The server remembers it
+  // for the visit, whatever the address says, so only the other parameters (which route,
+  // which stop) decide whether Streamlit would ask for the right page.
+  const FILTERS = ['period', 'days', 'weekday'];
+  function which(query) {
+    return Array.from(new URLSearchParams(query)).filter((kv) => FILTERS.indexOf(kv[0]) < 0)
+      .map((kv) => kv.join('=')).sort().join('&');
+  }
+
   function go(url) {
+    // the chosen period and days go along in the address, for a link that doesn't name its
+    // own: they are still chosen if the page has to be loaded afresh, or is shared from there
+    const now = new URLSearchParams(location.search);
+    FILTERS.forEach((k) => {
+      if (now.has(k) && !url.searchParams.has(k)) url.searchParams.set(k, now.get(k));
+    });
     const here = location.pathname + location.search;
     const there = url.pathname + url.search;
     if (appState() === null) { location.assign(url.href); return; }
-    history.pushState({}, '', there + url.hash);
+    if (here !== there && held && which(held) !== which(url.search)) {
+      // Streamlit would ask for the page with another route or stop than the link's: the
+      // ordinary way, which takes a second longer and opens the right page
+      location.assign(url.href);
+      return;
+    }
+    ours = true;
+    try { history.pushState({}, '', there + url.hash); } finally { ours = false; }
     if (here === there) {  // the same page: only the place on it changes
       const el = url.hash && document.getElementById(url.hash.slice(1));
       const main = document.querySelector('[data-testid="stMain"]');

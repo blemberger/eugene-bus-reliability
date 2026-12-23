@@ -5,10 +5,11 @@
 // it notes when the title was on screen, when the first section had its content and when
 // all had, and sends one line to /seen (Caddyfile: answered with nothing, kept in the access
 // log) when the page is complete, when it still isn't after 30 s, or when the visitor leaves
-// first. It also says which sections ended up empty, how many error boxes are showing and
-// how many of the site's files failed to load. `make fetch-dump` lists the lines
-// (eugene_bus_reliability/loads.py). The page's address and times only: nothing about the
-// visitor, no cookie.
+// first. It also says which sections ended up empty, which have their content in the page
+// but out of sight, how many error boxes are showing and how many of the site's files failed
+// to load. `make fetch-dump` lists the lines (eugene_bus_reliability/loads.py), each with the
+// browser it came from. The page's address and times only: nothing about the visitor, no
+// cookie.
 (function () {
   if (window.ebwSeen || !window.performance || !document.querySelectorAll) return;
   window.ebwSeen = true;
@@ -44,10 +45,12 @@
   }
 
   // The page's sections (common.loading: st-key-hold_<name>): how many there are, how many
-  // still show their placeholder or one of Streamlit's own, and the names of those that show
-  // nothing at all.
+  // still show their placeholder or one of Streamlit's own, the names of those that show
+  // nothing at all, and of those whose content is there, taking up its room, and can't be
+  // seen (what Firefox made of a section until the styles stopped relying on :has(); the
+  // height alone said such a section was fine).
   function sections() {
-    var out = { n: 0, waiting: 0, empty: [] };
+    var out = { n: 0, waiting: 0, empty: [], hidden: [] };
     var holds = document.querySelectorAll('[class*="st-key-hold_"]');
     for (var i = 0; i < holds.length; i++) {
       var h = holds[i];
@@ -60,9 +63,13 @@
       }
       if (pending) { out.waiting++; continue; }
       var body = h.querySelector('[class*="st-key-body_"]');
+      var name = (h.className.match(/st-key-hold_([\w-]+)/) || [])[1] || '?';
       if (!body || body.getBoundingClientRect().height < 4) {
-        var name = (h.className.match(/st-key-hold_([\w-]+)/) || [])[1] || '?';
         if (out.empty.length < 6) out.empty.push(name);
+      } else if (window.getComputedStyle) {
+        var shown = getComputedStyle(body);
+        if ((shown.visibility !== 'visible' || parseFloat(shown.opacity) < 0.05) &&
+            out.hidden.length < 6) out.hidden.push(name);
       }
     }
     return out;
@@ -75,7 +82,8 @@
     var url = '/seen?p=' + encodeURIComponent(view.page) + '&k=' + view.kind + '&r=' + why +
       '&t=' + Math.round(view.title) + '&f=' + Math.round(view.first) +
       '&a=' + Math.round(view.all || now) + '&n=' + s.n + '&w=' + s.waiting +
-      '&e=' + encodeURIComponent(s.empty.join(',')) + '&x=' + boxes +
+      '&e=' + encodeURIComponent(s.empty.join(',')) +
+      '&h=' + encodeURIComponent(s.hidden.join(',')) + '&x=' + boxes +
       '&s=' + failedFiles + '&j=' + scriptErrors + '&b=' + view.hidden +
       (document.getElementById('ebw-shell') ? '&c=1' : '');
     try {
