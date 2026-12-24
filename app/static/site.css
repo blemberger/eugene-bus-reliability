@@ -33,12 +33,35 @@ header [data-testid='stToolbar'] > div {
 
 /* ---- while something loads ---------------------------------------------------------- */
 
-/* a thin moving bar along the top of the window while the page works for more than a moment */
+/* a thin moving bar along the top of the window while the page works for more than a moment;
+   it fades in, so that work which ends just after the bar was due shows next to nothing of it */
 .stApp[data-test-script-state='running']::before {
   content: ''; position: fixed; top: 0; left: 0; width: 40%; height: 3px; background: #1f5f9e;
-  z-index: 1000002; opacity: 0; animation: ebw-loading 1.3s linear 0.7s infinite;
+  z-index: 1000002; opacity: 0;
+  animation: ebw-loading 1.3s linear 0.7s infinite, ebw-appear 0.3s ease-in 0.7s both;
 }
-@keyframes ebw-loading { 0% { left: -40%; opacity: 1; } 100% { left: 100%; opacity: 1; } }
+@keyframes ebw-loading { 0% { left: -40%; } 100% { left: 100%; } }
+@keyframes ebw-appear { 0% { opacity: 0; } 100% { opacity: 1; } }
+/* and from a third of a second after a link of the site is clicked until its page is drawn
+   (static/site.js marks the page meanwhile): the server's answer can itself take a second,
+   and a click that shows nothing for a second gets a second */
+html[data-ebw-going] .stApp::before {
+  content: ''; position: fixed; top: 0; left: 0; width: 40%; height: 3px; background: #1f5f9e;
+  z-index: 1000002; opacity: 0;
+  animation: ebw-loading 1.3s linear 0.35s infinite, ebw-appear 0.3s ease-in 0.35s both;
+}
+/* The server is away (static/site.js marks the page after a few seconds without a
+   connection): Streamlit's box over the page ("Connection error: Connection failed with
+   status 502") is left out, and a line at the foot of the window says what is happening. The
+   page stays readable, and Streamlit reconnects by itself. */
+html[data-ebw-offline] [data-testid='stDialog'], html[data-ebw-offline] [data-baseweb='modal'] { display: none !important; }
+html[data-ebw-offline] body::after {
+  content: 'Reconnecting to Eugene Bus Watch\2026  This page will carry on by itself.';
+  position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 1000003;
+  max-width: calc(100vw - 32px); box-sizing: border-box; padding: 10px 18px; border-radius: 10px;
+  background: #1b2533; color: #fff; font-size: 0.95rem; font-weight: 500; line-height: 1.35;
+  text-align: center; box-shadow: 0 4px 16px rgba(27, 37, 51, 0.25);
+}
 /* What a card showed stays while its new content is fetched (another period, another route),
    dimmed if that takes more than a moment, so it is clear the numbers are about to change. */
 [data-stale='true'] { opacity: 0.45 !important; transition: opacity 0.2s ease 0.35s !important; }
@@ -343,7 +366,7 @@ a.ebw-r:hover .ebw-go { transform: translateX(3px); }
 .ebw-h > div.ebw-left { justify-content: flex-start; }
 .ebw-h > div.ebw-hc { padding: 0; }
 .ebw-h label {
-  cursor: pointer; user-select: none; display: flex; align-items: flex-end;
+  cursor: pointer; -webkit-user-select: none; user-select: none; display: flex; align-items: flex-end;
   justify-content: inherit; width: calc(100% + 14px); margin: 0 -7px; padding: 7px;
   box-sizing: border-box;
 }

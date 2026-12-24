@@ -6,6 +6,7 @@ Reached from the Routes table or directly at /route?route=<route_id> (bookmarkab
 
 from __future__ import annotations
 
+import re
 from datetime import date
 
 import pandas as pd
@@ -98,8 +99,15 @@ if not ids:
 short = dict(zip(ids, routes["route_short_name"].astype(str), strict=False))
 long_of = dict(zip(ids, routes["route_long_name"].fillna("").astype(str), strict=False))
 route_id = st.query_params.get("route")
+no_such_route = None
 if route_id not in ids:
-    route_id = ids[0]
+    # the address may name the route as the buses do ("EmX") where LTD's data has a number,
+    # or name a route the timetable no longer has (an old link, a search engine's)
+    by_name = {name.lower(): rid for rid, name in short.items()}
+    if route_id and route_id.lower() in by_name:
+        route_id = by_name[route_id.lower()]
+    else:
+        no_such_route, route_id = route_id, ids[0]
     st.query_params["route"] = route_id
 route_name = short[route_id]
 long_name = long_of[route_id] if long_of[route_id] not in ("", route_name) else ""
@@ -108,6 +116,14 @@ st.set_page_config(page_title=f"Route {full_name}: how reliable? · Eugene Bus W
 title_slot.title(
     f"How reliable is route {route_name}" + (f" ({long_name})" if long_name else "") + "?"
 )
+if no_such_route:
+    # (the name is shown only if it is a plain short one: it comes from the address, and the
+    # note is drawn as Markdown)
+    named = f" “{no_such_route}”" if re.fullmatch(r"[A-Za-z0-9 ]{1,8}", no_such_route) else ""
+    st.info(
+        f"LTD's timetable has no route{named} now, so this is route {route_name}. "
+        "Every route is on the Routes page."
+    )
 
 # ---- direction: everything on the page follows it --------------------------------------------
 dirs = q(

@@ -21,6 +21,10 @@ gatherUsageStats = false
 
 [client]
 toolbarMode = "viewer"
+# An error outside a section (one in a section gets a line of the site's own:
+# common.section_failed) shows as a box without the Python traceback, the file paths and the
+# code around it, which are in the server's log.
+showErrorDetails = "none"
 
 [theme]
 base = "light"

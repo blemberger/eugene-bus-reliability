@@ -82,6 +82,7 @@ if os.environ.get("DATABASE_URL"):
         feed_banner,
         log_page_view,
         page_changed,
+        page_failed,
         start_page_run,
         start_query_refresher,
         warm_up,
@@ -97,16 +98,19 @@ if os.environ.get("DATABASE_URL"):
             st.query_params.get("route") if page.url_path == "route" else None,
         )
     )
-    feed_banner()
-    # before the page, so that it is the same element on every page: after it, it took the
-    # place of the next page's first container for as long as that page was loading
-    warm_up()
-    # the page view is counted with how long the page took to draw: its own script and the
-    # sections that load beside it (common.section)
-    run = start_page_run()
     try:
-        page.run()
-    finally:
-        log_page_view(page.url_path or "overview", run)
+        feed_banner()
+        # before the page, so that it is the same element on every page: after it, it took
+        # the place of the next page's first container for as long as that page was loading
+        warm_up()
+        # the page view is counted with how long the page took to draw: its own script and
+        # the sections that load beside it (common.section)
+        run = start_page_run()
+        try:
+            page.run()
+        finally:
+            log_page_view(page.url_path or "overview", run)
+    except Exception as exc:  # noqa: BLE001 — the visitor gets a line, the log the error
+        page_failed(page.url_path or "overview", exc)
 else:
     page.run()

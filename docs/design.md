@@ -115,7 +115,11 @@ Plan, in order of when it bites:
   recomputed after every build, and there before the first visitor. The Overview takes the
   server 0.6 s with its results kept and 1.5 s or more without. A pass takes the one
   processor for up to 20 s, so it stays clear of the builds: it waits for a running one to
-  finish and four minutes more.
+  finish and four minutes more. Between passes it draws the Overview and one other main
+  page every four minutes from the kept results (about a second, next to nothing asked of
+  the database): left alone for two hours, the site took 3.1 s on the server for the
+  Overview, with no build running, where it took 0.9 s minutes after a pass. An hourly line
+  in the log (`keep-warm:`) gives those draws' times and the app's memory.
 - **Two queues for the database** (`common._run`). The site runs three queries on the
   analysis tables at a time, and three others: the live feed, the timetable, and the small
   questions every page asks first (is there a newer build, is the feed alive). In one queue,
@@ -135,7 +139,15 @@ Plan, in order of when it bites:
   the link's route or stop differs from it; the chosen period and days go along in the
   address either way. The server writes a parameter only when it changes
   (`common.address_param`), so a visit that began at a plain address keeps the fast way
-  until a route or stop is chosen on a page.
+  until a route or stop is chosen on a page. A link is also followed the ordinary way when
+  the connection to the server is down (Streamlit drops the request without a word), and
+  when 10 s pass without the server starting on the page; it was 1.5 s, which a busy
+  server exceeded, so the click that should have been fast loaded the whole site.
+- **The Back button.** A parameter the server writes for a choice made on a page replaces
+  the address instead of adding a step to the browser's history (`site.js`): each one was a
+  step, and Back went through them with nothing on the page changing. Back to a page that
+  had a route or stop chosen loads it afresh when Streamlit holds another, for the reason
+  above.
 - **The first visit.** Streamlit's front end is about 2 MB compressed before the first
   chart (3.5 MB with the map and table code fetched after it), cached by the browser for a
   year. `app/seo_index.py` puts a loading shell in the HTML (the header and empty cards,
@@ -157,8 +169,31 @@ Plan, in order of when it bites:
   arrived a moment before the placeholder left stayed invisible for good (12 of the 28
   sections on the six main pages in a test, on a page that reported itself complete), while
   Chrome drew the same page correctly. Every change to the page's styles or scripts is
-  checked in both engines; the browsers' own reports (`static/seen.js`) say which browser
-  each came from and name any section whose content is there but can't be seen.
+  checked in three engines (Chrome's, Firefox's, and WebKit, which Safari is built on); the
+  browsers' own reports (`static/seen.js`) say which browser each came from and name any
+  section whose content is there but can't be seen.
+- **A section that fails says so and nothing more** (`common.section_failed`). The visitor
+  gets one line in its place ("This part of the page couldn't be loaded just now…"); the
+  error and its traceback go to the log after `ERROR section <name>`, and the site's check
+  of its own pages counts the line as a failure. An error outside any section gets the same
+  where the page stopped (`common.page_failed`, `ERROR page <name>`). Streamlit's default
+  put the Python traceback on the page (`client.showErrorDetails`, now "none").
+- **After a restart of the database, the kept connections are dead** and each shows it only
+  when next used. A query that meets one is asked again on another (`common._went_away`);
+  before, the next six queries failed, each as an error on someone's page.
+- **When the app isn't answering** (a deploy, a restart). A page being loaded keeps the
+  loading screen until the app is back, and says after 8 s that it will appear by itself
+  (`app/seo_index.py`); it used to drop the screen after 12 s and leave a white page, under
+  Streamlit's "Connection error: Connection failed with status 502" box. A page already
+  open stays readable with a line at its foot ("Reconnecting…") in place of that box
+  (`site.js`, `site.css`).
+- **Back after the connection was lost, the page is asked for again** (`site.js`, `again`).
+  Streamlit keeps a visit for two minutes after its connection drops. Past that (a phone
+  in a pocket, a laptop asleep), or after the app restarted, the browser reconnects to a
+  server that doesn't know the visit, and Streamlit leaves the page as it was with its
+  sections dead: a route or a period chosen in one did nothing and the live parts stopped
+  updating, without any sign of it. The page is now redrawn in place when the connection
+  returns, which also brings its live numbers up to date at once.
 - **A route's page, one direction: the predictions are added up beforehand**
   (`mart_prediction_direction_daily`). Adding up the per-stop rows when the page was asked
   for was its slowest question (1 s; 6 s for EmX). Lateness by hour and by stop for one

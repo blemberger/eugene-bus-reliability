@@ -18,6 +18,16 @@ A pass is also a check of those pages on the real data: a page that draws an err
 a section should be counts as failed, and the pass's line in the log names it (`make deploy`
 ends with that line; `make fetch-dump` shows the latest).
 
+Between passes the site stays warm: every four minutes stay_warm() draws the Overview and one
+other main page in turn, from the kept results, which asks the database next to nothing and
+takes about a second. Left alone for two hours, the site drew the Overview for the next
+visitor in 3.1 s on the server, with no update running, where it took 0.9 s minutes after a
+pass (all sections on the visitor's screen after 6.2 s and 2.7 s). The likely reason: on a
+server with 2 GB, where the updates read gigabytes of the database through memory every
+quarter of an hour, an idle program's memory is the first to be moved out, and the first
+visitor waits while it is read back. Once an hour a line in the log says how long those
+draws took and how much of the site's memory has been moved to disk.
+
 Started by serve.py, in a thread beside Streamlit. Its visits carry the cookie that keeps a
 browser out of the visitor counts (common.not_counted), and a browser name of their own.
 """
@@ -38,7 +48,15 @@ from eugene_bus_reliability.analytics import NOT_COUNTED_COOKIE
 # or a route's own page is not among them: each would add its queries to every update's work.
 PAGES = ("", "routes", "stops", "accuracy", "map", "arrivals", "methods")
 EVERY_S = 6 * 3600
+# between passes: how often the Overview (and one other page in turn) is drawn to stay warm,
+# how long such a draw may take, and how often the log gets a line about them
+WARM_EVERY_S = 4 * 60
+WARM_TIMEOUT_S = 60
+WARM_SAY_EVERY_S = 3600
 AGENT = "EugeneBusWatch-keep-ready"
+# in common.SECTION_FAILED and common.PAGE_FAILED (tests/test_page_scripts.py holds them
+# together)
+FAILED_WORDS = "couldn't be loaded just now"
 # how long a pass waits for a running update to finish (they take 3 to 7 minutes), and how
 # often it looks
 WAIT_FOR_UPDATE_S = 10 * 60
@@ -104,6 +122,11 @@ def draw(page: str, port: int, timeout: float = 180.0) -> float:
                 element = answer.delta.new_element
                 if element.WhichOneof("type") == "exception" and not element.exception.is_warning:
                     boxes.append(f"{element.exception.type}: {element.exception.message}"[:100])
+                # the line a visitor gets in place of a section or a page that failed
+                # (common.section_failed, page_failed; the error itself is in the log, after
+                # "ERROR section" or "ERROR page")
+                if element.WhichOneof("type") == "alert" and FAILED_WORDS in element.alert.body:
+                    boxes.append("a section or the page failed (see ERROR in the log)")
             if kind != "script_finished":
                 continue
             if answer.script_finished == done.FINISHED_SUCCESSFULLY:
@@ -128,10 +151,59 @@ def one_pass(port: int) -> tuple[dict[str, float], dict[str, str]]:
     return took, failed
 
 
+def memory() -> str:
+    """'180 MB in memory, 25 MB moved to disk': this program's own, as Linux counts it."""
+    try:
+        kb = {}
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith(("VmRSS:", "VmSwap:")):
+                    kb[line.split(":")[0]] = int(line.split()[1])
+        return f"{kb['VmRSS'] // 1024} MB in memory, {kb['VmSwap'] // 1024} MB moved to disk"
+    except Exception:  # noqa: BLE001 — not Linux, or not readable
+        return "memory not known"
+
+
+def stay_warm(port: int, seconds: float) -> None:
+    """For `seconds`: every WARM_EVERY_S draw the Overview and one other main page in turn, so
+    that what the site needs to draw a page is in memory when a visitor comes (see the top of
+    this file). A draw that fails gets a line in the log at once; the others one line an hour."""
+    until = time.monotonic() + seconds
+    said_at, took, turn = time.monotonic(), [], 0
+    while True:
+        left = until - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(WARM_EVERY_S, left))
+        if time.monotonic() >= until:
+            return
+        other = PAGES[1 + turn % (len(PAGES) - 1)]
+        turn += 1
+        for page in ("", other):
+            try:
+                seconds_taken = draw(page, port, timeout=WARM_TIMEOUT_S)
+                if not page:
+                    took.append(seconds_taken)
+            except Exception as exc:  # noqa: BLE001 — never let the thread end
+                print(
+                    f"keep-warm: {page or 'overview'} FAILED: {type(exc).__name__}: {exc}"[:200],
+                    flush=True,
+                )
+        if took and time.monotonic() - said_at >= WARM_SAY_EVERY_S:
+            took.sort()
+            print(
+                f"keep-warm: the Overview drawn {len(took)} times in the last hour to stay "
+                f"ready, in {took[0]:.1f} to {took[-1]:.1f} s (median {took[len(took) // 2]:.1f} s); "
+                f"the site has {memory()}",
+                flush=True,
+            )
+            said_at, took = time.monotonic(), []
+
+
 def keep_ready(port: int = 8501) -> None:
-    """Forever: draw the main pages, then wait EVERY_S, and for a running update to be over
-    (the first pass doesn't wait: the site has just started and has nothing ready). One line
-    in the log per pass, naming any page that failed."""
+    """Forever: draw the main pages, then stay warm for EVERY_S, and wait for a running update
+    to be over (the first pass doesn't wait: the site has just started and has nothing
+    ready). One line in the log per pass, naming any page that failed."""
     first = True
     while True:
         waited = 0.0 if first else wait_for_update()
@@ -153,4 +225,4 @@ def keep_ready(port: int = 8501) -> None:
             flush=True,
         )
         first = False
-        time.sleep(EVERY_S)
+        stay_warm(port, EVERY_S)

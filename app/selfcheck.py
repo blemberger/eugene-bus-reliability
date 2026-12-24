@@ -368,6 +368,8 @@ def main() -> None:
         print("streamlit is not installed here (the app extras); skipped")
         return
     print(f"python {sys.version.split()[0]} · streamlit {streamlit.__version__}")
+    # visitors are shown no error details (.streamlit/config.toml); this report is for them
+    streamlit.config.set_option("client.showErrorDetails", "full")
     describe_db()
     for page in PAGES:
         run_page(page, page)

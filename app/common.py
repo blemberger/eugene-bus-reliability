@@ -13,6 +13,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 import uuid
 from datetime import date, datetime, timedelta
 from datetime import time as dtime
@@ -166,15 +167,25 @@ def _query_label(sql: str) -> str:
 _POOL: queue.LifoQueue = queue.LifoQueue(maxsize=6)
 
 
-def _connection() -> psycopg.Connection:
+def _connection() -> tuple[psycopg.Connection, bool]:
+    """An open connection, and whether it is a kept one."""
     while True:
         try:
             conn = _POOL.get_nowait()
         except queue.Empty:
-            return psycopg.connect(DATABASE_URL, connect_timeout=5)
+            return psycopg.connect(DATABASE_URL, connect_timeout=5), False
         if not conn.closed and conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE:
-            return conn
+            return conn, True
         conn.close()
+
+
+def _went_away(conn: psycopg.Connection, kept: bool, exc: BaseException) -> bool:
+    """Did a kept connection turn out to be one the database had closed from its side while
+    it waited here (the database restarted)? That shows only when it is next used; the query
+    can then be asked again on another connection. Without this, the six kept connections
+    each failed one query after a restart of the database. (A query the database cut off for
+    taking too long leaves its connection open, and is not asked again.)"""
+    return kept and isinstance(exc, psycopg.OperationalError) and conn.closed
 
 
 def _release(conn: psycopg.Connection) -> None:
@@ -208,16 +219,20 @@ def _run(sql: str, params: tuple = ()) -> pd.DataFrame:
     asked_at = time.monotonic()
     with _DB_SLOTS if _HEAVY.search(sql) else _LIGHT_SLOTS:
         t0 = time.monotonic()
-        conn = _connection()
-        try:
-            with conn.transaction(), conn.cursor() as cur:
-                cur.execute("SET TRANSACTION READ ONLY")
-                cur.execute(sql, params)
-                cols = [d.name for d in cur.description]
-                rows = cur.fetchall()
-        except BaseException:
-            conn.close()  # a failed or interrupted connection is not reused
-            raise
+        while True:
+            conn, kept = _connection()
+            try:
+                with conn.transaction(), conn.cursor() as cur:
+                    cur.execute("SET TRANSACTION READ ONLY")
+                    cur.execute(sql, params)
+                    cols = [d.name for d in cur.description]
+                    rows = cur.fetchall()
+                break
+            except BaseException as exc:
+                again = _went_away(conn, kept, exc)
+                conn.close()  # a failed or interrupted connection is not reused
+                if not again:
+                    raise
         _release(conn)
     df = readable_stop_names(pd.DataFrame(rows, columns=cols))
     seconds = time.monotonic() - t0
@@ -522,6 +537,40 @@ PLACE_WAIT_S = 0.05
 SLOW_REDRAW_SECONDS = 2.0
 _SLOW_REDRAW_SAID: dict[str, float] = {}  # per section, when it last left that line
 
+# What a visitor is shown in place of a section, or of the rest of a page, that failed
+# (app/ready.py knows either by "couldn't be loaded just now", static/seen.js by the
+# st-key-failed_ of its box).
+SECTION_FAILED = "This part of the page couldn't be loaded just now. Reload the page to try again."
+PAGE_FAILED = "This page couldn't be loaded just now. Reload it in a minute to try again."
+
+
+def _failed(what: str, name: str, exc: Exception, shown: str) -> None:
+    from streamlit import runtime
+
+    if not runtime.exists():
+        raise exc
+    print(f"ERROR {what} {name} failed: {type(exc).__name__}: {exc}"[:400], flush=True)
+    traceback.print_exception(exc)
+    sys.stderr.flush()
+    with contextlib.suppress(Exception):
+        st.container(key=f"failed_{name}_{uuid.uuid4().hex[:8]}").error(shown)
+
+
+def section_failed(name: str, exc: Exception) -> None:
+    """A section raised an error (a query cut off by the database's time limit during a busy
+    update, a connection lost): the visitor gets one calm line where the section would be, and
+    the log gets the error and where it came from (`make fetch-dump` lists such lines). Left
+    to Streamlit, the visitor got a red box with the Python traceback, file paths and the
+    query. In a test or app/selfcheck.py, where nobody is being shown anything, the error is
+    raised as it is."""
+    _failed("section", name, exc, SECTION_FAILED)
+
+
+def page_failed(name: str, exc: Exception) -> None:
+    """The same for an error outside any section (the database can't be reached at all, or a
+    page's first question to it fails): the line stands where the page stopped."""
+    _failed("page", name, exc, PAGE_FAILED)
+
 
 def _section(func, run_every: str | None = None, key: str | None = None):
     """func as a fragment that loads beside the others on a page's first draw, counted in the
@@ -540,6 +589,8 @@ def _section(func, run_every: str | None = None, key: str | None = None):
         t0 = time.monotonic()
         try:
             func(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 — the visitor gets a line, the log the error
+            section_failed(func.__name__, exc)
         finally:
             _ASKED.reset(asked_token)
             _PLACED.reset(token)
@@ -2892,13 +2943,17 @@ def route_order(
     """The order the bus reaches one route's stops in one direction (a stop visited twice on a
     trip, as on a loop, has two places), and each (stop_id, stop_sequence)'s place in it
     (eugene_bus_reliability/stop_order.py)."""
-    conn = _connection()
-    try:
-        with conn.transaction():
-            order, place_of = route_stop_order(conn, fv, str(route_id), int(direction))
-    except BaseException:
-        conn.close()
-        raise
+    while True:
+        conn, kept = _connection()
+        try:
+            with conn.transaction():
+                order, place_of = route_stop_order(conn, fv, str(route_id), int(direction))
+            break
+        except BaseException as exc:
+            again = _went_away(conn, kept, exc)
+            conn.close()
+            if not again:
+                raise
     _release(conn)
     return order, place_of
 

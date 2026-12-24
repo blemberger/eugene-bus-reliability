@@ -131,7 +131,13 @@ only, and their prediction errors are kept as monthly counts.
   leave blank. The page's address and times only; no cookie, nothing about the visitor.
 - **The site checks its own main pages** each time it starts and every six hours
   (`app/ready.py`): it draws the seven pages in the menu on the real data, and a page with an
-  error box is named in its log line. `make deploy` ends with that line (`PAGES: ok ...`).
+  error box or a section that failed is named in its log line. `make deploy` ends with that
+  line (`PAGES: ok ...`). In between it draws two of them every four minutes to stay ready;
+  a failure there is a `keep-warm: ... FAILED` line at once, and once an hour a `keep-warm:`
+  line gives the draws' times and the app's memory (`make fetch-dump` shows the latest).
+- **A section or a page that failed** shows visitors one line in its place; the error is in
+  the app's log after `ERROR section <name> failed` or `ERROR page <name> failed`, with its
+  traceback, and in the dump's log lines.
 - **Google Analytics** is the site's traffic measure: the outside, standard one, the same your
   other sites can report to. Once, create a Google Analytics property for the site with a web
   data stream for its address, and put the stream's measurement id in the server's `.env`

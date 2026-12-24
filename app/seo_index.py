@@ -110,18 +110,25 @@ linear-gradient(#1b2533,#1b2533) center 26px/20px 2px no-repeat}}
 #ebw-shell header div:before{left:19px;top:10px}#ebw-shell header svg{height:29px}
 #ebw-shell main{padding:36px 10px 0}}
 @media (prefers-reduced-motion:reduce){#ebw-shell{transition:none}#ebw-shell .b{animation:none}}
+html[data-ebw-shell] [data-testid="stDialog"],html[data-ebw-shell] [data-baseweb="modal"]{display:none!important}
 """
 # The shell is taken away when the app has drawn the real header (its menu, or the menu button
 # on a narrow window), the page's title and the controls on the first screen (1.5 s after the
-# title at the latest); at once if Streamlit shows an error or a dialog; and after 12 s whatever
-# has happened, so that it can never hide a page that did come up. The menu item of the page
-# being loaded is marked, as the app marks it.
+# title at the latest). Once the app has its connection to the server: at once if Streamlit
+# shows an error or a dialog, and 12 s later whatever has happened, so that it can never hide
+# a page that did come up. Without a connection it stays, and after 8 s says why: the server
+# is restarting or can't be reached, and behind the shell there is nothing but an empty
+# window. While the shell is up, Streamlit's dialogs are kept out of sight (the last line of
+# the styles above): with the server away it puts "Connection error: Connection failed with
+# status 502" over the shell. The menu item of the page being loaded is marked, as the app
+# marks it.
 SHELL_JS = (
     "(function(){var s=document.getElementById('ebw-shell');if(!s)return;"
+    "var root=document.documentElement;root.setAttribute('data-ebw-shell','');"
     "var here=location.pathname.replace(/\\/+$/,'')||'/';"
     "s.querySelectorAll('nav a').forEach(function(a){"
     "if(a.getAttribute('href')===here)a.className='on'});"
-    "var t0=Date.now(),t1=0,gone=false;"
+    "var t0=Date.now(),t1=0,tc=0,gone=false,said=false;"
     "function q(x){return document.querySelector(x)}"
     # Streamlit's own thin grey bars, on the first screen and not in a part that has its
     # placeholder (static/site.css keeps those out of sight): a control or a link whose code
@@ -131,13 +138,23 @@ SHELL_JS = (
     "var r=a[i].getBoundingClientRect();if(r.height>0&&r.top<innerHeight)return true}"
     "return false}"
     "function drop(){if(gone)return;gone=true;seen.disconnect();clearInterval(timer);"
+    "root.removeAttribute('data-ebw-shell');"
     "s.style.opacity='0';setTimeout(function(){s.remove()},170)}"
-    "function check(){if(gone)return;var now=Date.now(),title=q('.stApp h1');"
+    "function check(){if(gone)return;var now=Date.now(),title=q('.stApp h1'),app=q('.stApp');"
     "if(title&&!t1)t1=now;"
+    # the app has its connection to the server: from then on it draws, or says why not
+    "var on=!!app&&app.getAttribute('data-test-connection-state')==='CONNECTED';"
+    "if(on&&!tc)tc=now;"
     'var menu=q(\'[data-testid="stTopNavLink"],[data-testid="stExpandSidebarButton"]\');'
-    "if((title&&((menu&&!bars())||now-t1>1500))||now-t0>12000"
-    '||q(\'[data-testid="stException"],[role="dialog"]\'))'
-    "requestAnimationFrame(function(){requestAnimationFrame(drop)})}"
+    "if((title&&((menu&&!bars())||now-t1>1500))"
+    '||(on&&(now-tc>12000||q(\'[data-testid="stException"],[role="dialog"]\'))))'
+    "{requestAnimationFrame(function(){requestAnimationFrame(drop)});return}"
+    # No connection after eight seconds: the server is restarting (an update of the site, a
+    # minute) or can't be reached. The screen stays and says so; taken away, it left an empty
+    # white window for as long as that lasted. Streamlit keeps trying by itself.
+    "if(!on&&!said&&now-t0>8000){said=true;var p=s.querySelector('main p');"
+    "if(p&&p.firstChild)p.firstChild.nodeValue='Still loading. If the site is restarting, "
+    "this page will appear by itself, usually within a minute. '}}"
     "var seen=new MutationObserver(check);"
     "seen.observe(document.documentElement,{childList:true,subtree:true});"
     "var timer=setInterval(check,250)})();"

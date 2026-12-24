@@ -78,7 +78,9 @@
   function send(why) {
     var s = sections();
     var now = performance.now() - view.t0;
-    var boxes = document.querySelectorAll('[data-testid="stException"]').length;
+    // Streamlit's error boxes, and the line a visitor gets for a section that failed
+    // (common.section_failed)
+    var boxes = document.querySelectorAll('[data-testid="stException"], [class*="st-key-failed_"]').length;
     var url = '/seen?p=' + encodeURIComponent(view.page) + '&k=' + view.kind + '&r=' + why +
       '&t=' + Math.round(view.title) + '&f=' + Math.round(view.first) +
       '&a=' + Math.round(view.all || now) + '&n=' + s.n + '&w=' + s.waiting +
