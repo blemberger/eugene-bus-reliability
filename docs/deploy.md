@@ -109,6 +109,26 @@ only, and their prediction errors are kept as monthly counts.
 
 ## 5. Checking on it
 
+- **An email when something stops.** Once an hour GitHub looks at the site from outside
+  (`.github/workflows/site-check.yml`, `eugene_bus_reliability/site_check.py`) and emails
+  you, as it does when the tests fail, when: the site or the app does not answer; bus
+  positions have not been stored for 30 minutes; no update has finished for 90 minutes, or
+  the last three ended with errors; a page has failed the site's own check for half an
+  hour; the disk is 85% full. The server says how it is doing in two small files the check
+  reads: `/reports/health.json` (the scheduler, every 2 minutes: `health.py`) and
+  `/static/health.json` (the site's check of its pages: `app/ready.py`).
+  One email per problem, not one an hour: the first failing run opens an issue in the
+  repository, which is how the check remembers that it has told you. It emails again after
+  a day while the problem lasts (after a week for the disk), at once if something else goes
+  wrong, and closes the issue when all is fine again.
+- **GitHub switches that check off after 60 days without a push** to the repository, and
+  says little or nothing first. The check emails you 15 days before; `make keep-site-check`
+  (an empty commit, pushed) then keeps it running, as any other push does.
+- **Laptop:** `make alert-status` shows what the check finds right now, its latest runs on
+  GitHub and what the newest said, and any alert that is open. It only reads.
+  `make alert-test` has the check send its email once, to see that it arrives: it pushes an
+  empty commit, GitHub emails "Run failed: Site check" within a few minutes, and the next
+  hourly run closes the test alert.
 - **Laptop:** `make status` shows where things stand on one screen: when the last update
   finished and whether it had errors, whether one is running now and how long its current
   step has taken against that step's usual time, any database query running over 20 minutes,

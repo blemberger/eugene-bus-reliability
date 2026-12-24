@@ -211,6 +211,15 @@ Plan, in order of when it bites:
 
 ## Operational risks and their mitigations
 
+- Any of the failures below going unnoticed → the hourly check on GitHub emails when the
+  site, the app, the collection, the updates or a page stops, and when the disk reaches 85%
+  (`site_check.py`; `docs/deploy.md`, "Checking on it"). It runs on GitHub's machines
+  because a check on the server stops with the server. It keeps one piece of state, an open
+  issue per problem, so that an outage is one email and a reminder a day, not one an hour.
+  GitHub pauses scheduled workflows in a public repository after 60 days without a push;
+  the check announces that 15 days ahead, and the owner's own push (`make keep-site-check`)
+  is what keeps it going. It does not re-enable itself from a script: GitHub has taken down
+  the best-known tool that did that.
 - Feed URL or format change → poller logs errors every cycle, the Status page shows fetch
   rate 0 and `make fetch-dump` shows the error lines. Archive continues to hold whatever was
   fetched. Fix the URL in `.env`; nothing else changes.

@@ -28,14 +28,22 @@ quarter of an hour, an idle program's memory is the first to be moved out, and t
 visitor waits while it is read back. Once an hour a line in the log says how long those
 draws took and how much of the site's memory has been moved to disk.
 
+How each page's latest draw went is also written to a small file the web server hands out
+(/static/health.json): the hourly check on GitHub reads it and emails when a page has been
+failing for half an hour (eugene_bus_reliability/site_check.py; health.py is the same for
+the collection and the updates).
+
 Started by serve.py, in a thread beside Streamlit. Its visits carry the cookie that keeps a
 browser out of the visitor counts (common.not_counted), and a browser name of their own.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import time
+from datetime import UTC, datetime
+from pathlib import Path
 
 import psycopg
 from streamlit.proto.BackMsg_pb2 import BackMsg
@@ -64,6 +72,46 @@ LOOK_EVERY_S = 15
 # after an update has finished, the kept results are brought up to date (under half a minute)
 # and people look at the new numbers; the next update is a quarter of an hour after the last
 AFTER_UPDATE_S = 4 * 60
+# under WEB_FILES_DIR, the folder Caddy hands the site's own files out from
+HEALTH_FILE = "static/health.json"
+
+# how each page's latest draw went: {"ok": True}, or {"ok": False, "since": when the first of
+# this run of failures was, "why": in a few words}
+_health: dict[str, dict] = {}
+
+
+def noted(name: str, exc: Exception | None = None) -> None:
+    """Remember how the latest draw of a page went."""
+    if exc is None:
+        _health[name] = {"ok": True}
+        return
+    if isinstance(exc, TimeoutError):
+        why = "took too long to draw"
+    elif "error box" in str(exc):
+        why = "showed an error where a section should be"
+    else:
+        why = "could not be drawn"
+    before = _health.get(name, {})
+    since = before.get("since") or datetime.now(tz=UTC).isoformat(timespec="seconds")
+    _health[name] = {"ok": False, "since": since, "why": why}
+
+
+def write_health() -> None:
+    """Put what noted() remembers where the web server hands it out; a reader gets the old
+    file or the new one, never half of it. Nothing to do where there is no such folder (a
+    laptop), and a failure to write is not worth a line: the check says the file is old."""
+    folder = os.environ.get("WEB_FILES_DIR")
+    if not folder:
+        return
+    try:
+        target = Path(folder) / HEALTH_FILE
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".part")
+        written = datetime.now(tz=UTC).isoformat(timespec="seconds")
+        tmp.write_text(json.dumps({"written": written, "pages": _health}) + "\n")
+        os.replace(tmp, target)
+    except OSError:
+        pass
 
 
 def update_running() -> bool:
@@ -146,8 +194,11 @@ def one_pass(port: int) -> tuple[dict[str, float], dict[str, str]]:
         name = page or "overview"
         try:
             took[name] = draw(page, port)
+            noted(name)
         except Exception as exc:  # noqa: BLE001 — a page that fails must not stop the others
             failed[name] = f"{type(exc).__name__}: {exc}".strip(": ")[:160]
+            noted(name, exc)
+    write_health()
     return took, failed
 
 
@@ -182,13 +233,16 @@ def stay_warm(port: int, seconds: float) -> None:
         for page in ("", other):
             try:
                 seconds_taken = draw(page, port, timeout=WARM_TIMEOUT_S)
+                noted(page or "overview")
                 if not page:
                     took.append(seconds_taken)
             except Exception as exc:  # noqa: BLE001 — never let the thread end
+                noted(page or "overview", exc)
                 print(
                     f"keep-warm: {page or 'overview'} FAILED: {type(exc).__name__}: {exc}"[:200],
                     flush=True,
                 )
+        write_health()
         if took and time.monotonic() - said_at >= WARM_SAY_EVERY_S:
             took.sort()
             print(

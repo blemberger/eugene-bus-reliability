@@ -1,0 +1,41 @@
+# Once an hour GitHub looks at the site from outside, and emails the repository's owner when
+# something is wrong: the site or the app not answering, bus positions or updates stopped, a
+# page failing, the disk nearly full, or GitHub about to switch this check itself off (it
+# does after 60 days without a push). eugene_bus_reliability/site_check.py says what counts
+# as wrong, and why there is one email per problem and not one an hour. `make alert-status`
+# shows how the check stands.
+name: Site check
+
+on:
+  schedule:
+    # hourly, away from the top of the hour, when GitHub starts its many jobs late
+    - cron: "23 * * * *"
+  # and after every push: a look at the site as it is deployed, and how `make alert-test`
+  # asks for a test of the email (below)
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write # the issue through which the check remembers that it has spoken
+
+concurrency:
+  group: site-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Is eugenebuswatch.com all right?
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Look at the site
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # `make alert-test` pushes an empty commit with this message: the check then reports
+          # one made-up problem, so that its email can be seen to arrive
+          SITE_CHECK_TEST: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, 'Test the hourly site check') }}
+        # the Python GitHub's machines come with: the check uses nothing but its standard library
+        run: python3 -m eugene_bus_reliability.site_check

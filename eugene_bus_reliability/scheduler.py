@@ -14,6 +14,8 @@ Runs forever in its own container (docker compose service `scheduler`):
                    (retention.py)
   * every day    — reload the static schedule if LTD published a new one,
                    and move stale predictions from rt.prediction_current to history
+  * every 2 min  — say how the collection, the updates and the disk are doing, in a file the
+                   hourly check on GitHub reads (health.py), from a thread of its own
 A loop that checks the clock is all this workload needs; the jobs are plain
 functions, so moving them to cron or an orchestrator changes only what calls them.
 """
@@ -31,7 +33,7 @@ from pathlib import Path
 
 import psycopg
 
-from eugene_bus_reliability import gtfs_static, retention, static_site, status
+from eugene_bus_reliability import gtfs_static, health, retention, static_site, status
 from eugene_bus_reliability.config import Settings
 
 log = logging.getLogger(__name__)
@@ -328,6 +330,7 @@ def main(settings: Settings, daily_hour_utc: int = 10) -> None:
     last_daily: datetime | None = None
     last_pages: datetime | None = None
     log.info("scheduler up: dbt build every %s, daily jobs at %02d:00 UTC", every, daily_hour_utc)
+    health.start(settings.database_url)
     while True:
         now = datetime.now(tz=UTC)
         try:

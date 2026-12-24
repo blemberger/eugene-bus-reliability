@@ -17,7 +17,7 @@ HOST_PGPORT := $(or $(POSTGRES_PORT),5432)
 TUNNEL_PORT := $(or $(TUNNEL_PORT),55439)
 VPS_DIR := $(or $(VPS_DIR),/opt/eugene-bus-reliability)
 
-.PHONY: help setup lock up down reset logs load-static poll-once poll scheduler run migrate check-db replay rebuild fingerprint report dump server-dump server-dbt-build server-full-refresh server-wait-ready wait-ready status server-status server-db-busy server-drop-before server-visitors visitors deploy fetch-dump app tunnel test test-all lint format dbt-deps dbt-build dbt-docs
+.PHONY: help setup lock up down reset logs load-static poll-once poll scheduler run migrate check-db replay rebuild fingerprint report dump server-dump server-dbt-build server-full-refresh server-wait-ready wait-ready status server-status server-db-busy server-drop-before server-visitors visitors deploy fetch-dump alert-status keep-site-check alert-test app tunnel test test-all lint format dbt-deps dbt-build dbt-docs
 
 help:             ## list these commands
 	@grep -hE '^[a-z-]+:.*## ' $(firstword $(MAKEFILE_LIST)) | awk 'BEGIN {FS = ":.*## "} {printf "  %-17s %s\n", $$1, $$2}'
@@ -110,6 +110,9 @@ server-dump:      ## on the server (no venv there): the same dump, run inside th
 	  docker compose --profile web logs --no-color --tail 2000 app | grep "query refresher" | tail -3; \
 	  echo "-- the site's files put where the web server hands them out (web_files.py), at the last start:"; \
 	  docker compose --profile web logs --no-color --tail 5000 app | grep "web files" | tail -1; \
+	  echo; echo "== WHAT THE HOURLY CHECK ON GITHUB READS (health.py: /reports/health.json; app/ready.py: /static/health.json)"; \
+	  docker compose exec -T scheduler cat /site/reports/health.json || echo "!! the scheduler has not written its report"; \
+	  docker compose --profile web exec -T app cat /web/static/health.json || echo "!! the site has not written its pages' report"; \
 	  echo; echo "== VISITS, step by step (from the web server's log, newest last)"; \
 	  docker compose --profile web exec -T caddy sh -c 'tail -n 40000 /data/access.log' \
 	    | docker compose exec -T poller python -m eugene_bus_reliability loads || echo "!! the visits report failed"; \
@@ -194,6 +197,16 @@ fetch-dump:       ## from the laptop: make the server's dump and copy it here as
 	ssh $(VPS_HOST) 'cd $(VPS_DIR) && make server-dump$(if $(DEEP), DEEP=1)'
 	scp -q $(VPS_HOST):$(VPS_DIR)/dump.txt dump.txt
 	@echo "copied the server's dump to $(CURDIR)/dump.txt ($$(wc -l < dump.txt) lines)"
+
+alert-status:     ## from the laptop: the hourly check on GitHub that emails when the site stops: what it finds right now, its latest runs there, any alert that is open; reads only
+	@python3 -m eugene_bus_reliability.site_check status
+
+keep-site-check:  ## from the laptop: an empty commit, pushed. GitHub switches the hourly check off after 60 days without a push; the check emails 15 days before
+	git commit --allow-empty -m "Keep the hourly site check running" && git push
+
+alert-test:       ## from the laptop: have the hourly check send its email once, to see that it arrives (an empty commit, pushed). GitHub emails within a few minutes; the next hourly run takes the alert back
+	git commit --allow-empty -m "Test the hourly site check's email" && git push
+	@echo "Pushed. Within a few minutes GitHub emails you: Run failed: Site check. The check closes its test alert by itself within the hour; make alert-status shows it meanwhile."
 
 app:              ## local dashboard at http://localhost:8501 (Ctrl+C to stop)
 	streamlit run app/streamlit_app.py
